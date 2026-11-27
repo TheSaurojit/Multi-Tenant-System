@@ -384,7 +384,17 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 
 Run `scripts/k6-load-test.js` with k6 against a production build (`npm run build`, then `npm start`) and representative database. The default scenario ramps to 50 VUs and sends a 90% dashboard / 10% CSV export mix. The test requires `SESSION_TOKENS` to be a JSON array containing at least one distinct, valid session token per VU; all test users should have export access in the selected organization and workspace. Supply it with `-e SESSION_TOKENS=...` along with `BASE_URL`, `ACTIVE_ORG`, and `ACTIVE_WORKSPACE` as needed. Keep tokens out of source control and logs.
 
-The thresholds require p95 below 2,000 ms for the combined HTTP requests, dashboard requests, and complete synchronous CSV downloads. Export checks validate the CSV response, and any failed or rate-limited request fails the test. The export path defaults to `range=last30`; run against data that produces representative CSV sizes.
+Start the production server with a raised export quota and an explicit connection pool, otherwise a fast run can exhaust the per-user export limit (20 requests / 5 minutes) or the default pool:
+
+```powershell
+$env:EXPORT_RATE_LIMIT = "5000"   # load-test only; never lower this in production
+$env:DB_POOL_MAX = "20"
+npm start
+```
+
+The export rate limit is enforced by the server, so the server must be started with `EXPORT_RATE_LIMIT` raised. The variable that `scripts/run-loadtest.ps1` sets only affects the script's own process (and the k6 run it launches); it cannot change an already-running server.
+
+The thresholds require p95 below 2,000 ms for the combined HTTP requests, dashboard requests, and complete synchronous CSV downloads. Export checks validate the CSV response, and any failed or rate-limited request fails the test. The scenario randomizes the five preset ranges (`last7`, `last30`, `last90`, `ytd`, `all`), three custom ranges, and nine categories, so the export cache is exercised across many filter combinations. `scripts/run-loadtest.ps1` pre-warms every range × category combination before timing starts; without a warm cache, the beginning of the run measures cold builds and a build stampede rather than steady-state latency.
 
 ---
 

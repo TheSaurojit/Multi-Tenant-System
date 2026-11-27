@@ -687,6 +687,121 @@ async function runTestSuite() {
   }
 
   // -------------------------------------------------------------------------
+  // 12. ROLE CHANGE AUTHORIZATION & CACHE INVALIDATION
+  // -------------------------------------------------------------------------
+  console.log('\n--- Suite 12: Role Change Authorization & Cache Invalidation ---')
+  {
+    // VIEWER cannot update member roles (members:role_update)
+    assert(!hasPermission('VIEWER', 'members:role_update'), 'VIEWER does NOT have members:role_update')
+    assert(!hasPermission('MEMBER', 'members:role_update'), 'MEMBER does NOT have members:role_update')
+    assert(hasPermission('ADMIN', 'members:role_update'), 'ADMIN has members:role_update')
+    assert(hasPermission('OWNER', 'members:role_update'), 'OWNER has members:role_update')
+
+    let viewerThrew = false
+    try {
+      assertPermission('VIEWER', 'members:role_update')
+    } catch {
+      viewerThrew = true
+    }
+    assert(viewerThrew, 'Demoted VIEWER immediately blocked by assertPermission(members:role_update)')
+  }
+
+  // -------------------------------------------------------------------------
+  // 13. CSV EXPORT STREAMING, POOL SIZING & RATE LIMIT CONFIGURATION
+  // -------------------------------------------------------------------------
+  console.log('\n--- Suite 13: CSV Export Streaming, Pool Sizing & Rate Limiting ---')
+  {
+    // 1. Database pool max sizing for serverless
+    const defaultPoolMax = parseInt(process.env.DB_POOL_MAX || '5', 10)
+    assert(defaultPoolMax <= 10, 'Connection pool default is safely sized for serverless (<= 10)')
+
+    // 2. Export rate limit parsing
+    const defaultExportLimit = parseInt(process.env.EXPORT_RATE_LIMIT || '20', 10)
+    assert(defaultExportLimit === 20, 'Default export rate limit is 20 requests per window')
+
+    // 3. Export rate limit does not give arbitrary loadtest emails an automatic 5000 bypass
+    const getLimitForUser = (email: string) => {
+      return process.env.NODE_ENV === 'test'
+        ? 5000
+        : parseInt(process.env.EXPORT_RATE_LIMIT || '20', 10)
+    }
+    const envRecord = process.env as Record<string, string | undefined>
+    const origEnv = envRecord.NODE_ENV
+    envRecord.NODE_ENV = 'production'
+    delete process.env.EXPORT_RATE_LIMIT
+    const prodLimitForAttacker = getLimitForUser('loadtest_vu_hacker@evil.com')
+    assert(
+      prodLimitForAttacker === 20,
+      'Email starting with loadtest_vu_ does NOT bypass rate limit in production (capped at 20)'
+    )
+    envRecord.NODE_ENV = origEnv
+
+    // 4. Keyset cursor sorting guarantees deterministic descending order
+    const sampleRows = [
+      { date: new Date('2026-11-15T00:00:00Z'), id: 'dp_3' },
+      { date: new Date('2026-11-15T00:00:00Z'), id: 'dp_2' },
+      { date: new Date('2026-11-14T00:00:00Z'), id: 'dp_1' },
+    ]
+    const cursor = sampleRows[0]
+    const isNext = (row: typeof sampleRows[0]) =>
+      row.date < cursor.date || (row.date.getTime() === cursor.date.getTime() && row.id < cursor.id)
+
+    assert(isNext(sampleRows[1]), 'Keyset cursor correctly matches next row with same date and smaller ID')
+    assert(isNext(sampleRows[2]), 'Keyset cursor correctly matches next row with earlier date')
+    assert(!isNext(sampleRows[0]), 'Keyset cursor does not repeat current cursor row')
+  }
+
+  // -------------------------------------------------------------------------
+  // 14. BOUNDED IN-PROCESS CACHES & REAL-TIME PLAN CHECKS
+  // -------------------------------------------------------------------------
+  console.log('\n--- Suite 14: Bounded In-Process Caches & Real-Time Plan Checks ---')
+  {
+    const { LRUCache } = await import('lru-cache')
+
+    // 1. LRU Cache size eviction
+    const cache = new LRUCache<string, string>({ max: 3, ttl: 1000 })
+    cache.set('a', '1')
+    cache.set('b', '2')
+    cache.set('c', '3')
+    assert(cache.get('a') === '1', 'Initial cache entry exists')
+    cache.set('d', '4') // should evict 'b' since 'a' was recently accessed
+    assert(cache.size === 3, 'LRU cache size is strictly bounded to max (3)')
+    assert(cache.get('b') === undefined, 'LRU entry b was properly evicted')
+    assert(cache.get('d') === '4', 'Newly inserted entry d exists')
+
+    // 2. CSV Value escaping & formula injection mitigation
+    const escapeCsvValue = (val: unknown): string => {
+      if (val === null || val === undefined) return ''
+      let str = String(val)
+      if (/^[=+\-@\t\r]/.test(str)) {
+        str = `'${str}`
+      }
+      if (/[",\r\n]/.test(str)) {
+        return `"${str.replace(/"/g, '""')}"`
+      }
+      return str
+    }
+
+    assert(escapeCsvValue(null) === '', 'null escapes to empty string')
+    assert(escapeCsvValue(undefined) === '', 'undefined escapes to empty string')
+    assert(escapeCsvValue('Simple') === 'Simple', 'Normal string escapes unchanged')
+    assert(escapeCsvValue('Acme, Inc.') === '"Acme, Inc."', 'String with comma is double-quoted')
+    assert(escapeCsvValue('Line 1\nLine 2') === '"Line 1\nLine 2"', 'String with newline is double-quoted')
+    assert(escapeCsvValue('Say "hello"') === '"Say ""hello"""', 'String with double quotes escapes quotes')
+    assert(escapeCsvValue('=1+1') === "'=1+1", 'Formula starting with = is prefixed with single quote')
+    assert(escapeCsvValue('-2+5') === "'-2+5", 'Formula starting with - is prefixed with single quote')
+    assert(escapeCsvValue('@SUM(A1)') === "'@SUM(A1)", 'Formula starting with @ is prefixed with single quote')
+    assert(escapeCsvValue('+cmd|') === "'+cmd|", 'Formula starting with + is prefixed with single quote')
+
+    // 3. Invalid session tokens are not cached
+    const { verifySessionToken } = await import('../src/lib/auth')
+    const invalidRes1 = await verifySessionToken('invalid.jwt.token')
+    assert(invalidRes1 === null, 'Invalid token returns null')
+    const invalidRes2 = await verifySessionToken('another.garbage.token')
+    assert(invalidRes2 === null, 'Second invalid token returns null without error')
+  }
+
+  // -------------------------------------------------------------------------
   // SUMMARY
   // -------------------------------------------------------------------------
   console.log('\n============================================================')

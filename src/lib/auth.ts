@@ -3,6 +3,7 @@ import { SignJWT, jwtVerify } from 'jose'
 import { cookies } from 'next/headers'
 import { redirect } from 'next/navigation'
 import { cache } from 'react'
+import { LRUCache } from 'lru-cache'
 import { prisma } from './db'
 import { Role, Plan, Prisma } from '../../generated/prisma'
 
@@ -71,19 +72,20 @@ export async function createSessionToken(payload: SessionPayload): Promise<strin
     .sign(JWT_SECRET)
 }
 
-const tokenPayloadCache = new Map<string, { payload: SessionPayload | null; expiresAt: number }>()
+const tokenPayloadCache = new LRUCache<string, SessionPayload>({
+  max: 5000,
+  ttl: 60_000,
+})
 
 export async function verifySessionToken(token: string): Promise<SessionPayload | null> {
-  const now = Date.now()
   const cached = tokenPayloadCache.get(token)
-  if (cached && cached.expiresAt > now) {
-    return cached.payload
+  if (cached) {
+    return cached
   }
 
   try {
     const { payload } = await jwtVerify(token, JWT_SECRET)
     if (!payload.userId || typeof payload.sessionVersion !== 'number') {
-      tokenPayloadCache.set(token, { payload: null, expiresAt: now + 10000 })
       return null
     }
     const sessionPayload: SessionPayload = {
@@ -91,10 +93,10 @@ export async function verifySessionToken(token: string): Promise<SessionPayload 
       email: payload.email as string,
       sessionVersion: payload.sessionVersion,
     }
-    tokenPayloadCache.set(token, { payload: sessionPayload, expiresAt: now + 60000 })
+    tokenPayloadCache.set(token, sessionPayload)
     return sessionPayload
   } catch {
-    tokenPayloadCache.set(token, { payload: null, expiresAt: now + 10000 })
+    // Do not cache invalid tokens to prevent random cookie values from exhausting memory
     return null
   }
 }
@@ -118,33 +120,27 @@ export async function bumpSessionVersion(userId: string): Promise<number> {
   return updated.sessionVersion
 }
 
-type DbUserWithRelations = Prisma.UserGetPayload<{
-  include: {
-    memberships: {
-      include: {
-        organization: {
-          include: {
-            workspaces: true
-          }
-        }
-      }
-    }
+type DbUserBasic = Prisma.UserGetPayload<{
+  select: {
+    id: true
+    email: true
+    name: true
+    avatarUrl: true
+    sessionVersion: true
   }
 }>
 
-interface CachedUserData {
-  user: DbUserWithRelations
-  expiresAt: number
-}
-const userDbCache = new Map<string, CachedUserData>()
-const userDbInFlight = new Map<string, Promise<DbUserWithRelations | null>>()
+const userDbCache = new LRUCache<string, DbUserBasic>({
+  max: 1000,
+  ttl: 60_000,
+})
+const userDbInFlight = new Map<string, Promise<DbUserBasic | null>>()
 
-async function getCachedDbUser(userId: string, sessionVersion: number): Promise<DbUserWithRelations | null> {
+async function getCachedDbUser(userId: string, sessionVersion: number): Promise<DbUserBasic | null> {
   const cacheKey = `${userId}:${sessionVersion}`
-  const now = Date.now()
   const cached = userDbCache.get(cacheKey)
-  if (cached && cached.expiresAt > now) {
-    return cached.user
+  if (cached) {
+    return cached
   }
 
   const inFlight = userDbInFlight.get(cacheKey)
@@ -156,23 +152,17 @@ async function getCachedDbUser(userId: string, sessionVersion: number): Promise<
     try {
       const user = await prisma.user.findUnique({
         where: { id: userId },
-        include: {
-          memberships: {
-            include: {
-              organization: {
-                include: {
-                  workspaces: {
-                    orderBy: { createdAt: 'asc' },
-                  },
-                },
-              },
-            },
-          },
+        select: {
+          id: true,
+          email: true,
+          name: true,
+          avatarUrl: true,
+          sessionVersion: true,
         },
       })
 
       if (user) {
-        userDbCache.set(cacheKey, { user, expiresAt: Date.now() + 60000 })
+        userDbCache.set(cacheKey, user)
       }
       return user
     } finally {
@@ -279,16 +269,33 @@ export const getCurrentUser = cache(async (): Promise<CurrentUser | null> => {
 
     const user = await getCachedDbUser(session.userId, session.sessionVersion)
 
-    if (!user || user.memberships.length === 0) return null
+    if (!user) return null
 
     // Revoked session (logout, removed from org, re-issued credentials)
     if (user.sessionVersion !== session.sessionVersion) return null
 
+    // Memberships are NOT cached across requests so role changes and plan
+    // changes take effect immediately without reading stale authorization data.
+    const memberships = await prisma.membership.findMany({
+      where: { userId: user.id },
+      include: {
+        organization: {
+          include: {
+            workspaces: {
+              orderBy: { createdAt: 'asc' },
+            },
+          },
+        },
+      },
+    })
+
+    if (memberships.length === 0) return null
+
     // Determine active org
     const activeOrgCookie = cookieStore.get(ORG_COOKIE_NAME)?.value
     const activeMembership =
-      user.memberships.find((m) => m.organizationId === activeOrgCookie) ||
-      user.memberships[0]
+      memberships.find((m) => m.organizationId === activeOrgCookie) ||
+      memberships[0]
 
     // Determine active workspace inside the active org
     const activeWorkspaceCookie = cookieStore.get(WORKSPACE_COOKIE_NAME)?.value
@@ -325,7 +332,7 @@ export const getCurrentUser = cache(async (): Promise<CurrentUser | null> => {
         slug: w.slug,
         description: w.description,
       })),
-      memberships: user.memberships.map((m) => ({
+      memberships: memberships.map((m) => ({
         orgId: m.organizationId,
         orgName: m.organization.name,
         orgSlug: m.organization.slug,

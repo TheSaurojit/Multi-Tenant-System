@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
 import { jwtVerify } from 'jose'
+import { LRUCache } from 'lru-cache'
 
 if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
   throw new Error(
@@ -25,22 +26,27 @@ if (
 
 const JWT_SECRET = new TextEncoder().encode(process.env.JWT_SECRET)
 
-const tokenValidityCache = new Map<string, { valid: boolean; expiresAt: number }>()
+const tokenValidityCache = new LRUCache<string, boolean>({
+  max: 5000,
+  ttl: 60_000,
+})
 
 async function isValidSessionToken(token: string): Promise<boolean> {
-  const now = Date.now()
   const cached = tokenValidityCache.get(token)
-  if (cached && cached.expiresAt > now) {
-    return cached.valid
+  if (cached !== undefined) {
+    return cached
   }
 
   try {
     const { payload } = await jwtVerify(token, JWT_SECRET)
     const valid = Boolean(payload?.userId)
-    tokenValidityCache.set(token, { valid, expiresAt: now + 60000 })
+    if (valid) {
+      tokenValidityCache.set(token, true)
+    }
+    // Do not cache invalid tokens to prevent memory growth from arbitrary cookie values
     return valid
   } catch {
-    tokenValidityCache.set(token, { valid: false, expiresAt: now + 10000 })
+    // Do not cache invalid tokens
     return false
   }
 }

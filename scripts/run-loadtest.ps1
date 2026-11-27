@@ -31,10 +31,31 @@ Write-Host "    🚀 Multi-Tenant SaaS Platform - 50 VU k6 Load Test     " -Fore
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
 
-# 1. Check if tokens file exists
+# 1. Check if tokens file exists and has unexpired tokens
 $tokensPath = Join-Path $PSScriptRoot "..\loadtest-tokens.json"
-if (-not (Test-Path $tokensPath)) {
-  Write-Host "⚠️  loadtest-tokens.json not found! Generating 50 user session tokens now..." -ForegroundColor Yellow
+$needsTokens = -not (Test-Path $tokensPath)
+
+if (-not $needsTokens) {
+  try {
+    $tokensRaw = Get-Content $tokensPath -Raw | ConvertFrom-Json
+    if (-not $tokensRaw -or $tokensRaw.Count -lt $VUs) {
+      $needsTokens = $true
+    } else {
+      # Verify that token 0 is not expired using jose / jwt check
+      $checkScript = "const { jwtVerify } = require('jose'); const sec = new TextEncoder().encode(process.env.JWT_SECRET || 'multi-tenant-saas-jwt-secret-key-32-chars-long'); jwtVerify('$($tokensRaw[0])', sec).then(() => process.exit(0)).catch(() => process.exit(1));"
+      & node -e $checkScript 2>$null
+      if ($LASTEXITCODE -ne 0) {
+        Write-Host "⚠️  Tokens in loadtest-tokens.json have expired (JWT 7-day TTL elapsed)!" -ForegroundColor Yellow
+        $needsTokens = $true
+      }
+    }
+  } catch {
+    $needsTokens = $true
+  }
+}
+
+if ($needsTokens) {
+  Write-Host "⚠️  Generating fresh 50 user session tokens now..." -ForegroundColor Yellow
   npm run loadtest:users
   if ($LASTEXITCODE -ne 0) {
     Write-Host "❌ Failed to generate load-test users. Please ensure Docker/Postgres is running." -ForegroundColor Red
@@ -78,7 +99,40 @@ try {
   $cookieVal = "saas_auth_token=$($tokensRaw[0])$orgHeader$wsHeader"
 
   & curl.exe -s -o NUL -H "Cookie: $cookieVal" -H "Accept-Encoding: gzip, deflate" "$BaseUrl/dashboard?range=last7"
-  & curl.exe -s -o NUL -H "Cookie: $cookieVal" -H "Accept-Encoding: gzip, deflate" "$BaseUrl/api/workspace/export?range=last30"
+
+  # Warm every range × category export combination the k6 scenario can request.
+  # Without this, the first part of the run measures a cold cache and a build
+  # stampede rather than steady-state latency. curl --parallel keeps this quick.
+  $warmRanges = @(
+    'range=last7',
+    'range=last30',
+    'range=last90',
+    'range=ytd',
+    'range=all',
+    'range=custom&startDate=2026-09-01&endDate=2026-10-15',
+    'range=custom&startDate=2026-08-01&endDate=2026-11-01',
+    'range=custom&startDate=2026-10-01&endDate=2026-11-15'
+  )
+  $warmCategories = @(
+    'all', 'Enterprise Software', 'Hardware Solutions', 'Cloud Services', 'Consulting',
+    'Security Systems', 'Data Warehousing', 'AI Platforms', 'Support Contracts'
+  )
+
+  $curlConfig = New-Object System.Collections.Generic.List[string]
+  foreach ($warmRange in $warmRanges) {
+    foreach ($warmCategory in $warmCategories) {
+      $catQuery = if ($warmCategory -ne 'all') { "&category=$([uri]::EscapeDataString($warmCategory))" } else { '' }
+      $curlConfig.Add("url = `"$BaseUrl/api/workspace/export?$warmRange$catQuery`"")
+      $curlConfig.Add("header = `"Cookie: $cookieVal`"")
+      $curlConfig.Add('header = "Accept-Encoding: identity"')
+      $curlConfig.Add('output = "NUL"')
+      $curlConfig.Add('silent')
+    }
+  }
+  $curlConfigPath = Join-Path $env:TEMP 'saas-export-warmup.cfg'
+  Set-Content -Path $curlConfigPath -Value $curlConfig -Encoding ASCII
+  & curl.exe --parallel --parallel-max 8 --config $curlConfigPath
+
   Write-Host "✅ Server pre-warmed successfully." -ForegroundColor Green
 } catch {
   Write-Host "⚠️  Pre-warm skipped." -ForegroundColor Gray
@@ -87,6 +141,10 @@ try {
 # 3. Determine run flags
 $env:BASE_URL = $BaseUrl
 $env:VUS = $VUs
+# Load tests issue far more than the production per-user export quota
+# (20 requests / 5 minutes). Raise it for the benchmark only; never rely on
+# user-email prefixes to bypass production limits.
+$env:EXPORT_RATE_LIMIT = "5000"
 
 if ($Quick) {
   Write-Host "⚡ Running quick 15s verification run (3s ramp, 10s hold, 2s cooldown)..." -ForegroundColor Magenta

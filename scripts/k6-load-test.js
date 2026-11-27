@@ -30,8 +30,19 @@ export const options = {
 };
 
 const BASE_URL = __ENV.BASE_URL || "http://localhost:3000";
-const TARGET_PATH = __ENV.TARGET_PATH || "/dashboard?range=last7";
-const EXPORT_PATH = __ENV.EXPORT_PATH || "/api/workspace/export?range=last30";
+
+const PRESET_RANGES = ["last7", "last30", "last90", "ytd", "all"];
+const BENCHMARK_CATEGORIES = [
+  "all",
+  "Enterprise Software",
+  "Hardware Solutions",
+  "Cloud Services",
+  "Consulting",
+  "Security Systems",
+  "Data Warehousing",
+  "AI Platforms",
+  "Support Contracts",
+];
 
 let SESSION_TOKENS = [];
 try {
@@ -97,9 +108,34 @@ export default function () {
     cookieHeaders.push(`saas_active_workspace=${ACTIVE_WORKSPACE}`);
   }
 
+  // Dynamic randomized query parameters per iteration
+  const rangeIdx = (__ITER + __VU * 7) % (PRESET_RANGES.length + 3);
+  let rangeParam;
+  let isLast7 = false;
+  if (rangeIdx < PRESET_RANGES.length) {
+    const rangeName = PRESET_RANGES[rangeIdx];
+    rangeParam = `range=${rangeName}`;
+    if (rangeName === "last7") isLast7 = true;
+  } else {
+    // Custom date ranges across the benchmark dataset's history
+    const customRanges = [
+      { start: "2026-09-01", end: "2026-10-15" },
+      { start: "2026-08-01", end: "2026-11-01" },
+      { start: "2026-10-01", end: "2026-11-15" },
+    ];
+    const cr = customRanges[rangeIdx - PRESET_RANGES.length];
+    rangeParam = `range=custom&startDate=${cr.start}&endDate=${cr.end}`;
+  }
+
+  const catIdx = (__ITER * 3 + __VU * 11) % BENCHMARK_CATEGORIES.length;
+  const cat = BENCHMARK_CATEGORIES[catIdx];
+  const catParam = cat !== "all" ? `&category=${encodeURIComponent(cat)}` : "";
+
   // Realistic request mix: 10% CSV exports, 90% dashboard page requests
   const isExport = (__ITER + __VU) % 10 === 0;
-  const path = isExport ? EXPORT_PATH : TARGET_PATH;
+  const path = isExport
+    ? (__ENV.EXPORT_PATH || `/api/workspace/export?${rangeParam}${catParam}`)
+    : (__ENV.TARGET_PATH || `/dashboard?${rangeParam}${catParam}`);
 
   const params = {
     headers: {
@@ -118,7 +154,9 @@ export default function () {
     exportDuration.add(res.timings.duration);
   } else {
     dashboardDuration.add(res.timings.duration);
-    dashboardLast7Duration.add(res.timings.duration);
+    if (isLast7 || path.includes("range=last7")) {
+      dashboardLast7Duration.add(res.timings.duration);
+    }
   }
 
   const checks = {
@@ -128,6 +166,8 @@ export default function () {
   if (isExport) {
     checks["CSV content type"] = (r) => r.headers["Content-Type"]?.includes("text/csv");
     checks["CSV body received"] = (r) => typeof r.body === "string" && r.body.startsWith("Date,");
+    // k6 normalizes response header names to lowercase.
+    checks["not double-gzipped"] = (r) => !r.headers["content-encoding"] || r.headers["content-encoding"] !== "gzip";
   }
   const ok = check(res, checks);
 

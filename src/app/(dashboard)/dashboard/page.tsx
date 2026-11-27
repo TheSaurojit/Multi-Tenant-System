@@ -1,4 +1,5 @@
 import React from 'react'
+import { LRUCache } from 'lru-cache'
 import { requireAuthUser } from '@/lib/auth'
 import { getWorkspaceAnalytics, resolveDateRange } from '@/lib/analytics-engine'
 import { prisma } from '@/lib/db'
@@ -10,15 +11,190 @@ import { getPlanLimits } from '@/lib/plans'
 import { getRetentionCutoff } from '@/lib/feature-limits'
 import { Prisma } from '../../../../generated/prisma'
 
+type RecentPointRaw = Prisma.DataPointGetPayload<{
+  select: {
+    id: true
+    datasetId: true
+    organizationId: true
+    workspaceId: true
+    date: true
+    category: true
+    subCategory: true
+    metric1: true
+    metric2: true
+    metric3: true
+    region: true
+    channel: true
+    metadata: true
+    createdAt: true
+  }
+}>
+
+type SavedReportItem = Prisma.SavedReportGetPayload<Record<string, never>>
+
 interface DashboardDataCacheEntry {
   analytics: Awaited<ReturnType<typeof getWorkspaceAnalytics>>
-  savedReports: any[]
-  recentPoints: any[]
-  expiresAt: number
+  savedReports: SavedReportItem[]
+  recentPoints: RecentPointRaw[]
 }
 
-const dashboardDataCache = new Map<string, DashboardDataCacheEntry>()
+// Serve stale entries while a background refresh runs. A cache expiry should
+// never make a user wait for 7 analytics queries, which is what caused latency
+// spikes once a 30s window rolled over under load.
+const dashboardDataCache = new LRUCache<string, DashboardDataCacheEntry>({
+  max: 200,
+  ttl: 60_000,
+  allowStale: true,
+})
 const dashboardInFlight = new Map<string, Promise<DashboardDataCacheEntry>>()
+
+interface DashboardDataParams {
+  organizationId: string
+  workspaceId: string
+  datasetId?: string
+  range: string
+  category?: string[]
+  customStartDateStr?: string
+  customEndDateStr?: string
+  startDate?: Date
+  endDate?: Date
+  effectiveRecentStart?: Date
+}
+
+function getDashboardCacheKey({
+  organizationId,
+  workspaceId,
+  datasetId,
+  range,
+  category,
+  customStartDateStr,
+  customEndDateStr,
+}: DashboardDataParams): string {
+  return `${organizationId}:${workspaceId}:${datasetId || 'all'}:${range}:${category ? category.join(',') : 'all'}:${customStartDateStr || ''}:${customEndDateStr || ''}`
+}
+
+function fetchDashboardData(
+  params: DashboardDataParams,
+  cacheKey: string
+): Promise<DashboardDataCacheEntry> {
+  let inFlight = dashboardInFlight.get(cacheKey)
+  if (!inFlight) {
+    inFlight = (async () => {
+      try {
+        const {
+          organizationId,
+          workspaceId,
+          datasetId,
+          range,
+          category,
+          customStartDateStr,
+          customEndDateStr,
+          startDate,
+          endDate,
+          effectiveRecentStart,
+        } = params
+
+        // Resolve completed datasets once to eliminate repeated JOINs on 1M rows
+        const completedDatasets = await prisma.dataset.findMany({
+          where: {
+            organizationId,
+            workspaceId,
+            status: 'COMPLETED',
+            ...(datasetId && datasetId !== 'all' ? { id: datasetId } : {}),
+          },
+          select: { id: true },
+        })
+        const completedIds = completedDatasets.map((d) => d.id)
+
+        const recentWhere: Prisma.DataPointWhereInput = {
+          organizationId,
+          workspaceId,
+          datasetId: completedIds.length === 1 ? completedIds[0] : { in: completedIds },
+          date: {
+            gte: effectiveRecentStart,
+            ...(endDate ? { lte: endDate } : {}),
+          },
+        }
+        if (category) recentWhere.category = { in: category }
+
+        const results = await Promise.all([
+          getWorkspaceAnalytics({
+            organizationId,
+            workspaceId,
+            datasetId,
+            startDate,
+            endDate,
+            categories: category,
+            cacheIdentity: {
+              range,
+              startDate: customStartDateStr,
+              endDate: customEndDateStr,
+            },
+          }),
+          prisma.savedReport.findMany({
+            where: {
+              organizationId,
+              workspaceId,
+            },
+            orderBy: { updatedAt: 'desc' },
+          }),
+          prisma.dataPoint.findMany({
+            where: recentWhere,
+            select: {
+              id: true,
+              datasetId: true,
+              organizationId: true,
+              workspaceId: true,
+              date: true,
+              category: true,
+              subCategory: true,
+              metric1: true,
+              metric2: true,
+              metric3: true,
+              region: true,
+              channel: true,
+              metadata: true,
+              createdAt: true,
+            },
+            orderBy: { date: 'desc' },
+            take: 15,
+          }),
+        ])
+
+        const entry: DashboardDataCacheEntry = {
+          analytics: results[0],
+          savedReports: results[1],
+          recentPoints: results[2],
+        }
+        dashboardDataCache.set(cacheKey, entry)
+        return entry
+      } finally {
+        dashboardInFlight.delete(cacheKey)
+      }
+    })()
+    dashboardInFlight.set(cacheKey, inFlight)
+  }
+
+  return inFlight
+}
+
+async function getCachedDashboardData(
+  params: DashboardDataParams
+): Promise<DashboardDataCacheEntry> {
+  const cacheKey = getDashboardCacheKey(params)
+  const cachedData = dashboardDataCache.get(cacheKey, { allowStale: true })
+
+  if (cachedData) {
+    if (dashboardDataCache.getRemainingTTL(cacheKey) <= 0) {
+      void fetchDashboardData(params, cacheKey).catch((err) => {
+        console.error('Dashboard background refresh failed:', err)
+      })
+    }
+    return cachedData
+  }
+
+  return fetchDashboardData(params, cacheKey)
+}
 
 export default async function DashboardPage({
   searchParams,
@@ -52,110 +228,18 @@ export default async function DashboardPage({
     effectiveRecentStart = retentionCutoff
   }
 
-  const cacheKey = `${currentUser.activeOrgId}:${currentUser.activeWorkspaceId}:${datasetId || 'all'}:${range}:${category ? category.join(',') : 'all'}:${customStartDateStr || ''}:${customEndDateStr || ''}`
-  const now = Date.now()
-  let cachedData = dashboardDataCache.get(cacheKey)
-
-  let analytics: Awaited<ReturnType<typeof getWorkspaceAnalytics>>
-  let savedReports: any[]
-  let recentPoints: any[]
-
-  if (cachedData && cachedData.expiresAt > now) {
-    analytics = cachedData.analytics
-    savedReports = cachedData.savedReports
-    recentPoints = cachedData.recentPoints
-  } else {
-    let inFlight = dashboardInFlight.get(cacheKey)
-    if (!inFlight) {
-      inFlight = (async () => {
-        try {
-          // Resolve completed datasets once to eliminate repeated JOINs on 1M rows
-          const completedDatasets = await prisma.dataset.findMany({
-            where: {
-              organizationId: currentUser.activeOrgId,
-              workspaceId: currentUser.activeWorkspaceId,
-              status: 'COMPLETED',
-              ...(datasetId && datasetId !== 'all' ? { id: datasetId } : {}),
-            },
-            select: { id: true },
-          })
-          const completedIds = completedDatasets.map((d) => d.id)
-
-          const recentWhere: Prisma.DataPointWhereInput = {
-            organizationId: currentUser.activeOrgId,
-            workspaceId: currentUser.activeWorkspaceId,
-            datasetId: completedIds.length === 1 ? completedIds[0] : { in: completedIds },
-            date: {
-              gte: effectiveRecentStart,
-              ...(endDate ? { lte: endDate } : {}),
-            },
-          }
-          if (category) recentWhere.category = { in: category }
-
-          const results = await Promise.all([
-            getWorkspaceAnalytics({
-              organizationId: currentUser.activeOrgId,
-              workspaceId: currentUser.activeWorkspaceId,
-              datasetId,
-              startDate,
-              endDate,
-              categories: category,
-              cacheIdentity: {
-                range,
-                startDate: customStartDateStr,
-                endDate: customEndDateStr,
-              },
-            }),
-            prisma.savedReport.findMany({
-              where: {
-                organizationId: currentUser.activeOrgId,
-                workspaceId: currentUser.activeWorkspaceId,
-              },
-              orderBy: { updatedAt: 'desc' },
-            }),
-            prisma.dataPoint.findMany({
-              where: recentWhere,
-              select: {
-                id: true,
-                datasetId: true,
-                organizationId: true,
-                workspaceId: true,
-                date: true,
-                category: true,
-                subCategory: true,
-                metric1: true,
-                metric2: true,
-                metric3: true,
-                region: true,
-                channel: true,
-                metadata: true,
-                createdAt: true,
-              },
-              orderBy: { date: 'desc' },
-              take: 15,
-            }),
-          ])
-
-          const entry: DashboardDataCacheEntry = {
-            analytics: results[0],
-            savedReports: results[1],
-            recentPoints: results[2],
-            expiresAt: Date.now() + 30000, // 30 second TTL
-          }
-          dashboardDataCache.set(cacheKey, entry)
-          return entry
-        } finally {
-          dashboardInFlight.delete(cacheKey)
-        }
-      })()
-      dashboardInFlight.set(cacheKey, inFlight)
-    }
-
-    const resolved = await inFlight
-    analytics = resolved.analytics
-    savedReports = resolved.savedReports
-    recentPoints = resolved.recentPoints
-  }
+  const { analytics, savedReports, recentPoints } = await getCachedDashboardData({
+    organizationId: currentUser.activeOrgId,
+    workspaceId: currentUser.activeWorkspaceId,
+    datasetId,
+    range,
+    category,
+    customStartDateStr,
+    customEndDateStr,
+    startDate,
+    endDate,
+    effectiveRecentStart,
+  })
 
   // Check if workspace has any datasets
   if (analytics.datasets.length === 0) {

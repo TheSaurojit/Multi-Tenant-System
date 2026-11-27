@@ -235,6 +235,14 @@ export async function updateMemberRoleAction({
     data: { role: newRole },
   })
 
+  // Invalidate any active session tokens and cache for the updated user
+  // so permissions cannot be exercised from pre-update sessions.
+  try {
+    await bumpSessionVersion(targetUserId)
+  } catch (error) {
+    console.error('Failed to bump session version for role-updated user:', error)
+  }
+
   await logAuditEvent({
     organizationId: user.activeOrgId,
     userId: user.id,
