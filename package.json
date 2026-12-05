@@ -9,15 +9,17 @@
     "lint": "eslint",
     "postinstall": "prisma generate",
     "test": "tsx -r ./scripts/mock-server-only.js scripts/run-tests.ts",
+    "test:e2e": "playwright test",
+    "test:e2e:headed": "playwright test --headed",
     "db:up": "docker compose up -d",
     "db:down": "docker compose down",
     "db:migrate": "prisma migrate dev",
     "db:deploy": "prisma migrate deploy",
     "db:seed": "tsx -r ./scripts/mock-server-only.js prisma/seed.ts",
     "db:studio": "prisma studio",
-    "loadtest:users": "tsx -r ./scripts/mock-server-only.js scripts/create-loadtest-users.ts",
-    "loadtest:seed-1m": "tsx -r ./scripts/mock-server-only.js scripts/seed-1m-loadtest.ts",
+    "loadtest:seed": "tsx -r ./scripts/mock-server-only.js scripts/seed-loadtest.ts",
     "loadtest:run": "k6 run scripts/k6-load-test.js",
+    "loadtest:export": "k6 run -e EXPORT_RATIO=1 scripts/k6-load-test.js",
     "loadtest:quick": "k6 run -e RAMP_DURATION=3s -e DURATION=10s -e COOLDOWN_DURATION=2s scripts/k6-load-test.js"
   },
   "dependencies": {
@@ -33,6 +35,7 @@
     "next": "^16.4.6",
     "papaparse": "^5.7.0",
     "pg": "^8.23.0",
+    "pg-copy-streams": "^7.0.0",
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "recharts": "^3.10.1",
@@ -42,11 +45,13 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@tailwindcss/postcss": "^4",
     "@types/bcryptjs": "^2.4.6",
     "@types/node": "^20",
     "@types/papaparse": "^5.5.2",
     "@types/pg": "^8.23.1",
+    "@types/pg-copy-streams": "^1.2.5",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "babel-plugin-react-compiler": "1.0.0",
@@ -56,5 +61,8 @@
     "tailwindcss": "^4",
     "tsx": "^4.23.13",
     "typescript": "^5"
+  },
+  "overrides": {
+    "effect": "^3.22.1"
   }
 }

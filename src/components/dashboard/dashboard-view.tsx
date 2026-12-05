@@ -90,6 +90,13 @@ interface DashboardViewProps {
   retentionInfo?: RetentionInfo
 }
 
+const inrFormatter = new Intl.NumberFormat('en-IN')
+const defaultNumberFormatter = new Intl.NumberFormat('en-US')
+
+function formatInrNumber(val: unknown): string {
+  return inrFormatter.format(Number(val) || 0)
+}
+
 function getNextPlanRetentionCta(currentPlan?: string): string {
   const normalized = currentPlan?.toUpperCase()
   if (normalized === 'FREE') {
@@ -405,7 +412,7 @@ export function DashboardView({
             )}
           </div>
           <div className="mt-2 text-2xl font-bold text-zinc-900 dark:text-zinc-100 tracking-tight">
-            ₹{kpis.primaryTotal.toLocaleString('en-IN')}
+            ₹{formatInrNumber(kpis.primaryTotal)}
           </div>
           <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">vs. previous period</p>
         </div>
@@ -437,8 +444,8 @@ export function DashboardView({
           </div>
           <div className="mt-2 text-2xl font-bold text-zinc-900 dark:text-zinc-100 tracking-tight">
             {isMarketing
-              ? kpis.secondaryTotal.toLocaleString('en-IN')
-              : `₹${kpis.secondaryTotal.toLocaleString('en-IN')}`}
+              ? formatInrNumber(kpis.secondaryTotal)
+              : `₹${formatInrNumber(kpis.secondaryTotal)}`}
           </div>
           <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">operational costs / traffic</p>
         </div>
@@ -469,7 +476,7 @@ export function DashboardView({
             )}
           </div>
           <div className="mt-2 text-2xl font-bold text-zinc-900 dark:text-zinc-100 tracking-tight">
-            {kpis.tertiaryTotal.toLocaleString()}
+            {defaultNumberFormatter.format(Number(kpis.tertiaryTotal) || 0)}
           </div>
           <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">completed transactions</p>
         </div>
@@ -486,7 +493,7 @@ export function DashboardView({
           </div>
           <div className="mt-2 text-2xl font-bold text-zinc-900 dark:text-zinc-100 tracking-tight">
             {kpis.efficiencyUnit}
-            {kpis.efficiencyValue.toLocaleString()}
+            {defaultNumberFormatter.format(Number(kpis.efficiencyValue) || 0)}
           </div>
           <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">unit economics metric</p>
         </div>
@@ -549,13 +556,13 @@ export function DashboardView({
                       {p.subCategory || '—'}
                     </td>
                     <td className="py-3 px-4 text-right font-semibold text-zinc-900 dark:text-zinc-100">
-                      ₹{Number(p.metric1).toLocaleString('en-IN')}
+                      ₹{formatInrNumber(p.metric1)}
                     </td>
                     <td className="py-3 px-4 text-right text-zinc-600 dark:text-zinc-300">
-                      {isMarketing ? Number(p.metric2).toLocaleString('en-IN') : `₹${Number(p.metric2).toLocaleString('en-IN')}`}
+                      {isMarketing ? formatInrNumber(p.metric2) : `₹${formatInrNumber(p.metric2)}`}
                     </td>
                     <td className="py-3 px-4 text-right text-zinc-600 dark:text-zinc-300">
-                      {Number(p.metric3).toLocaleString('en-IN')}
+                      {formatInrNumber(p.metric3)}
                     </td>
                     <td className="py-3 px-4 text-zinc-500 dark:text-zinc-400">
                       {p.region || p.channel || '—'}

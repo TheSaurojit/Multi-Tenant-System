@@ -26,7 +26,7 @@ const contentSecurityPolicy = [
 
 const nextConfig: NextConfig = {
   reactCompiler: true,
-  serverExternalPackages: ["@prisma/adapter-pg", "pg", "bcryptjs"],
+  serverExternalPackages: ["@prisma/adapter-pg", "pg", "pg-copy-streams", "bcryptjs"],
   poweredByHeader: false,
   experimental: {
     serverActions: {

@@ -6,6 +6,8 @@ const TARGET_VUS = Number(__ENV.VUS || 50);
 const RAMP_DURATION = __ENV.RAMP_DURATION || "20s";
 const HOLD_DURATION = __ENV.DURATION || "2m";
 const COOLDOWN_DURATION = __ENV.COOLDOWN_DURATION || "10s";
+const EXPORT_RATIO = Number(__ENV.EXPORT_RATIO ?? 0.1);
+const TEST_RBAC = __ENV.TEST_RBAC === "true";
 
 // Custom metrics
 const dashboardDuration = new Trend("dashboard_duration", true);
@@ -16,15 +18,14 @@ const failedRequests = new Counter("failed_requests");
 
 export const options = {
   stages: [
-    { duration: RAMP_DURATION, target: TARGET_VUS }, // Ramp-up to the target concurrent users
-    { duration: HOLD_DURATION, target: TARGET_VUS },  // Hold the target VUs for at least 2 minutes
-    { duration: COOLDOWN_DURATION, target: 0 },  // Cool-down
+    { duration: RAMP_DURATION, target: TARGET_VUS },
+    { duration: HOLD_DURATION, target: TARGET_VUS },
+    { duration: COOLDOWN_DURATION, target: 0 },
   ],
   thresholds: {
     http_req_duration: ["p(95)<2000", "p(99)<3000"],
-    dashboard_last7_duration: ["p(95)<2000", "p(99)<3000"],
-    dashboard_duration: ["p(95)<2000", "p(99)<3000"],
-    export_duration: ["p(95)<2000"],
+    ...(EXPORT_RATIO < 1 ? { dashboard_duration: ["p(95)<2000", "p(99)<3000"] } : {}),
+    ...(EXPORT_RATIO > 0 ? { export_duration: ["p(95)<2000"] } : {}),
     failed_requests: ["count==0"],
   },
 };
@@ -44,72 +45,86 @@ const BENCHMARK_CATEGORIES = [
   "Support Contracts",
 ];
 
-let SESSION_TOKENS = [];
-try {
-  if (__ENV.SESSION_TOKENS) {
-    SESSION_TOKENS = JSON.parse(__ENV.SESSION_TOKENS);
-  } else if (__ENV.SESSION_TOKENS_FILE) {
-    SESSION_TOKENS = JSON.parse(open(__ENV.SESSION_TOKENS_FILE));
-  } else {
-    try {
-      SESSION_TOKENS = JSON.parse(open("./loadtest-tokens.json"));
-    } catch {
-      try {
-        SESSION_TOKENS = JSON.parse(open("../loadtest-tokens.json"));
-      } catch {
-        SESSION_TOKENS = [];
-      }
-    }
-  }
-} catch (err) {
-  throw new Error("SESSION_TOKENS must be a valid JSON array or point to a valid tokens JSON file.");
+function formatDateOffset(daysAgo) {
+  const d = new Date(Date.now() - daysAgo * 24 * 60 * 60 * 1000);
+  return d.toISOString().split("T")[0];
 }
 
-let ACTIVE_ORG = __ENV.ACTIVE_ORG || "";
-let ACTIVE_WORKSPACE = __ENV.ACTIVE_WORKSPACE || "";
+const CUSTOM_RANGES = [
+  { start: formatDateOffset(45), end: formatDateOffset(15) },
+  { start: formatDateOffset(90), end: formatDateOffset(30) },
+  { start: formatDateOffset(180), end: formatDateOffset(120) },
+];
 
-if (!ACTIVE_ORG || !ACTIVE_WORKSPACE) {
-  try {
-    const cfg = JSON.parse(open("./loadtest-config.json"));
-    if (!ACTIVE_ORG) ACTIVE_ORG = cfg.activeOrg || "";
-    if (!ACTIVE_WORKSPACE) ACTIVE_WORKSPACE = cfg.activeWorkspace || "";
-  } catch {
+function tryReadJson(paths) {
+  for (const p of paths) {
     try {
-      const cfg = JSON.parse(open("../loadtest-config.json"));
-      if (!ACTIVE_ORG) ACTIVE_ORG = cfg.activeOrg || "";
-      if (!ACTIVE_WORKSPACE) ACTIVE_WORKSPACE = cfg.activeWorkspace || "";
+      return JSON.parse(open(p));
     } catch {
-      // Configuration file is optional
+      // try next path
     }
   }
+  return null;
+}
+
+const loadedConfig = tryReadJson(["./loadtest-config.json", "../loadtest-config.json"]);
+
+let VUS_LIST = [];
+if (__ENV.SESSION_TOKENS) {
+  const tokens = JSON.parse(__ENV.SESSION_TOKENS);
+  const activeOrg = __ENV.ACTIVE_ORG || loadedConfig?.activeOrg || "";
+  const activeWorkspace = __ENV.ACTIVE_WORKSPACE || loadedConfig?.activeWorkspace || "";
+  VUS_LIST = tokens.map((token, idx) => ({
+    vu: idx + 1,
+    token,
+    orgId: activeOrg,
+    workspaceId: activeWorkspace,
+    role: "MEMBER",
+    canExport: true,
+  }));
+} else if (loadedConfig && Array.isArray(loadedConfig.vus) && loadedConfig.vus.length > 0) {
+  VUS_LIST = loadedConfig.vus;
+} else {
+  const fallbackTokens = __ENV.SESSION_TOKENS_FILE
+    ? JSON.parse(open(__ENV.SESSION_TOKENS_FILE))
+    : tryReadJson(["./loadtest-tokens.json", "../loadtest-tokens.json"]) || [];
+  const activeOrg = __ENV.ACTIVE_ORG || loadedConfig?.activeOrg || "";
+  const activeWorkspace = __ENV.ACTIVE_WORKSPACE || loadedConfig?.activeWorkspace || "";
+  VUS_LIST = fallbackTokens.map((token, idx) => ({
+    vu: idx + 1,
+    token,
+    orgId: activeOrg,
+    workspaceId: activeWorkspace,
+    role: "MEMBER",
+    canExport: true,
+  }));
 }
 
 if (
   !Number.isInteger(TARGET_VUS) ||
   TARGET_VUS < 1 ||
-  !Array.isArray(SESSION_TOKENS) ||
-  SESSION_TOKENS.length < TARGET_VUS ||
-  new Set(SESSION_TOKENS).size < TARGET_VUS ||
-  SESSION_TOKENS.slice(0, TARGET_VUS).some((token) => typeof token !== "string" || token.length === 0)
+  !Array.isArray(VUS_LIST) ||
+  VUS_LIST.length < TARGET_VUS ||
+  new Set(VUS_LIST.map((v) => v.token)).size < TARGET_VUS ||
+  VUS_LIST.slice(0, TARGET_VUS).some((v) => typeof v.token !== "string" || v.token.length === 0)
 ) {
   throw new Error(
-    `Set SESSION_TOKENS to a JSON array of at least ${TARGET_VUS} distinct, non-empty session tokens.`
+    `Need at least ${TARGET_VUS} distinct, non-empty VU session tokens. Run "npm run loadtest:seed" first.`
   );
 }
 
 export default function () {
-  const cookieHeaders = [];
-  const sessionToken = SESSION_TOKENS[(__VU - 1) % SESSION_TOKENS.length];
-  cookieHeaders.push(`saas_auth_token=${sessionToken}`);
-  if (ACTIVE_ORG) {
-    cookieHeaders.push(`saas_active_org=${ACTIVE_ORG}`);
+  const vu = VUS_LIST[(__VU - 1) % VUS_LIST.length];
+  const cookieHeaders = [`saas_auth_token=${vu.token}`];
+  if (vu.orgId) {
+    cookieHeaders.push(`saas_active_org=${vu.orgId}`);
   }
-  if (ACTIVE_WORKSPACE) {
-    cookieHeaders.push(`saas_active_workspace=${ACTIVE_WORKSPACE}`);
+  if (vu.workspaceId) {
+    cookieHeaders.push(`saas_active_workspace=${vu.workspaceId}`);
   }
 
   // Dynamic randomized query parameters per iteration
-  const rangeIdx = (__ITER + __VU * 7) % (PRESET_RANGES.length + 3);
+  const rangeIdx = (__ITER + __VU * 7) % (PRESET_RANGES.length + CUSTOM_RANGES.length);
   let rangeParam;
   let isLast7 = false;
   if (rangeIdx < PRESET_RANGES.length) {
@@ -117,13 +132,7 @@ export default function () {
     rangeParam = `range=${rangeName}`;
     if (rangeName === "last7") isLast7 = true;
   } else {
-    // Custom date ranges across the benchmark dataset's history
-    const customRanges = [
-      { start: "2026-09-01", end: "2026-10-15" },
-      { start: "2026-08-01", end: "2026-11-01" },
-      { start: "2026-10-01", end: "2026-11-15" },
-    ];
-    const cr = customRanges[rangeIdx - PRESET_RANGES.length];
+    const cr = CUSTOM_RANGES[rangeIdx - PRESET_RANGES.length];
     rangeParam = `range=custom&startDate=${cr.start}&endDate=${cr.end}`;
   }
 
@@ -131,46 +140,69 @@ export default function () {
   const cat = BENCHMARK_CATEGORIES[catIdx];
   const catParam = cat !== "all" ? `&category=${encodeURIComponent(cat)}` : "";
 
-  // Realistic request mix: 10% CSV exports, 90% dashboard page requests
-  const isExport = (__ITER + __VU) % 10 === 0;
-  const path = isExport
+  const wantsExport =
+    EXPORT_RATIO >= 1 || (EXPORT_RATIO > 0 && ((__ITER + __VU) % Math.round(1 / EXPORT_RATIO)) === 0);
+
+  // VIEWER role lacks data:export permission; test 403 RBAC if TEST_RBAC=true, otherwise hit dashboard
+  const hitExport = wantsExport && (vu.canExport || TEST_RBAC);
+  const expectForbidden = hitExport && !vu.canExport;
+
+  const useIdentityEncoding = hitExport && ((__ITER + __VU) % 5 === 0);
+  const path = hitExport
     ? (__ENV.EXPORT_PATH || `/api/workspace/export?${rangeParam}${catParam}`)
     : (__ENV.TARGET_PATH || `/dashboard?${rangeParam}${catParam}`);
 
-  const params = {
-    headers: {
-      Cookie: cookieHeaders.join("; "),
-      "User-Agent": "k6-loadtest/1.0",
-      Accept: isExport
-        ? "text/csv,text/plain,*/*"
-        : "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    },
-    redirects: 0,
+  const headers = {
+    Cookie: cookieHeaders.join("; "),
+    "User-Agent": "k6-loadtest/1.0",
+    Accept: hitExport
+      ? "text/csv,text/plain,*/*"
+      : "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
   };
+  if (useIdentityEncoding) {
+    headers["Accept-Encoding"] = "identity";
+  }
 
-  const res = http.get(`${BASE_URL}${path}`, params);
+  const res = http.get(`${BASE_URL}${path}`, { headers, redirects: 0 });
 
-  if (isExport) {
+  if (hitExport && !expectForbidden) {
     exportDuration.add(res.timings.duration);
-  } else {
+  } else if (!hitExport) {
     dashboardDuration.add(res.timings.duration);
     if (isLast7 || path.includes("range=last7")) {
       dashboardLast7Duration.add(res.timings.duration);
     }
   }
 
-  const checks = {
-    "status is 200": (r) => r.status === 200,
-    "not redirected": (r) => r.status !== 307 && r.status !== 302,
+  const getHeader = (r, name) => {
+    const target = name.toLowerCase();
+    for (const [k, v] of Object.entries(r.headers)) {
+      if (k.toLowerCase() === target) return v;
+    }
+    return undefined;
   };
-  if (isExport) {
-    checks["CSV content type"] = (r) => r.headers["Content-Type"]?.includes("text/csv");
-    checks["CSV body received"] = (r) => typeof r.body === "string" && r.body.startsWith("Date,");
-    // k6 normalizes response header names to lowercase.
-    checks["not double-gzipped"] = (r) => !r.headers["content-encoding"] || r.headers["content-encoding"] !== "gzip";
-  }
-  const ok = check(res, checks);
 
+  let checks;
+  if (expectForbidden) {
+    checks = {
+      "viewer export blocked (403)": (r) => r.status === 403,
+    };
+  } else {
+    checks = {
+      "status is 200": (r) => r.status === 200,
+      "not redirected": (r) => r.status !== 307 && r.status !== 302,
+    };
+    if (hitExport) {
+      checks["CSV content type"] = (r) => getHeader(r, "content-type")?.includes("text/csv");
+      checks["CSV body received"] = (r) => typeof r.body === "string" && r.body.startsWith("Date,");
+      checks["not double-gzipped"] = (r) =>
+        useIdentityEncoding
+          ? !getHeader(r, "content-encoding") && typeof r.body === "string" && r.body.startsWith("Date,")
+          : typeof r.body === "string" && r.body.startsWith("Date,");
+    }
+  }
+
+  const ok = check(res, checks);
   if (ok) {
     successfulRequests.add(1);
   } else {

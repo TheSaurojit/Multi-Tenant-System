@@ -1,46 +1,25 @@
 import React from 'react'
 import { LRUCache } from 'lru-cache'
 import { requireAuthUser } from '@/lib/auth'
-import { getWorkspaceAnalytics, resolveDateRange } from '@/lib/analytics-engine'
-import { prisma } from '@/lib/db'
-import { DashboardView } from '@/components/dashboard/dashboard-view'
+import { computeWorkspaceAnalytics, DatasetItem, resolveDateRange } from '@/lib/analytics-engine'
+import { pool } from '@/lib/db'
+import { DashboardView, DataPointItem, SavedReportItem } from '@/components/dashboard/dashboard-view'
 import { EmptyState } from '@/components/ui/empty-state'
 import { BarChart3 } from 'lucide-react'
 
 import { getPlanLimits } from '@/lib/plans'
 import { getRetentionCutoff } from '@/lib/feature-limits'
-import { Prisma } from '../../../../generated/prisma'
-
-type RecentPointRaw = Prisma.DataPointGetPayload<{
-  select: {
-    id: true
-    datasetId: true
-    organizationId: true
-    workspaceId: true
-    date: true
-    category: true
-    subCategory: true
-    metric1: true
-    metric2: true
-    metric3: true
-    region: true
-    channel: true
-    metadata: true
-    createdAt: true
-  }
-}>
-
-type SavedReportItem = Prisma.SavedReportGetPayload<Record<string, never>>
+import { Plan } from '../../../../generated/prisma'
 
 interface DashboardDataCacheEntry {
-  analytics: Awaited<ReturnType<typeof getWorkspaceAnalytics>>
+  analytics: Awaited<ReturnType<typeof computeWorkspaceAnalytics>>
   savedReports: SavedReportItem[]
-  recentPoints: RecentPointRaw[]
+  recentPoints: DataPointItem[]
 }
 
 // Serve stale entries while a background refresh runs. A cache expiry should
-// never make a user wait for 7 analytics queries, which is what caused latency
-// spikes once a 30s window rolled over under load.
+// never make a user wait for analytics queries, which caused latency spikes
+// once a TTL window rolled over under load.
 const dashboardDataCache = new LRUCache<string, DashboardDataCacheEntry>({
   max: 200,
   ttl: 60_000,
@@ -54,6 +33,7 @@ interface DashboardDataParams {
   datasetId?: string
   range: string
   category?: string[]
+  plan?: Plan
   customStartDateStr?: string
   customEndDateStr?: string
   startDate?: Date
@@ -87,6 +67,7 @@ function fetchDashboardData(
           datasetId,
           range,
           category,
+          plan,
           customStartDateStr,
           customEndDateStr,
           startDate,
@@ -94,77 +75,120 @@ function fetchDashboardData(
           effectiveRecentStart,
         } = params
 
-        // Resolve completed datasets once to eliminate repeated JOINs on 1M rows
-        const completedDatasets = await prisma.dataset.findMany({
-          where: {
-            organizationId,
-            workspaceId,
-            status: 'COMPLETED',
-            ...(datasetId && datasetId !== 'all' ? { id: datasetId } : {}),
-          },
-          select: { id: true },
-        })
-        const completedIds = completedDatasets.map((d) => d.id)
+        // Fetch datasets and saved reports once via pool.query to avoid duplicate
+        // Dataset queries and Prisma overhead on cold/varied filter misses.
+        const [dsRes, repRes] = await Promise.all([
+          pool.query({
+            text: `SELECT id, name, type, "rowCount", status, "createdAt"
+                   FROM "Dataset"
+                   WHERE "organizationId" = $1 AND "workspaceId" = $2
+                   ORDER BY "createdAt" DESC`,
+            values: [organizationId, workspaceId],
+            rowMode: 'array',
+          }),
+          pool.query({
+            text: `SELECT id, name, description, filters, "updatedAt"
+                   FROM "SavedReport"
+                   WHERE "organizationId" = $1 AND "workspaceId" = $2
+                   ORDER BY "updatedAt" DESC`,
+            values: [organizationId, workspaceId],
+            rowMode: 'array',
+          }),
+        ])
 
-        const recentWhere: Prisma.DataPointWhereInput = {
-          organizationId,
-          workspaceId,
-          datasetId: completedIds.length === 1 ? completedIds[0] : { in: completedIds },
-          date: {
-            gte: effectiveRecentStart,
-            ...(endDate ? { lte: endDate } : {}),
-          },
+        const allDatasets: DatasetItem[] = dsRes.rows.map((r) => ({
+          id: r[0] as string,
+          name: r[1] as string,
+          type: r[2] as string,
+          rowCount: Number(r[3] || 0),
+          status: r[4] as string,
+          createdAt: r[5] as Date,
+        }))
+
+        const savedReports: SavedReportItem[] = repRes.rows.map((r) => ({
+          id: r[0] as string,
+          name: r[1] as string,
+          description: (r[2] as string | null) ?? null,
+          filters: r[3],
+          updatedAt: r[4] as Date,
+        }))
+
+        const completedIds = allDatasets
+          .filter((d) => d.status === 'COMPLETED' && (!datasetId || datasetId === 'all' || d.id === datasetId))
+          .map((d) => d.id)
+
+        const recentValues: unknown[] = [organizationId, workspaceId]
+        const recentClauses: string[] = [
+          '"organizationId" = $1',
+          '"workspaceId" = $2',
+        ]
+        if (completedIds.length === 1) {
+          recentValues.push(completedIds[0])
+          recentClauses.push(`"datasetId" = $${recentValues.length}`)
+        } else if (completedIds.length > 1) {
+          recentValues.push(completedIds)
+          recentClauses.push(`"datasetId" = ANY($${recentValues.length}::text[])`)
         }
-        if (category) recentWhere.category = { in: category }
+        if (effectiveRecentStart) {
+          recentValues.push(effectiveRecentStart)
+          recentClauses.push(`date >= $${recentValues.length}`)
+        }
+        if (endDate) {
+          recentValues.push(endDate)
+          recentClauses.push(`date <= $${recentValues.length}`)
+        }
+        if (category && category.length > 0) {
+          recentValues.push(category)
+          recentClauses.push(`category = ANY($${recentValues.length}::text[])`)
+        }
 
-        const results = await Promise.all([
-          getWorkspaceAnalytics({
+        const [analytics, recentRes] = await Promise.all([
+          computeWorkspaceAnalytics({
             organizationId,
             workspaceId,
             datasetId,
             startDate,
             endDate,
             categories: category,
+            plan,
+            datasets: allDatasets,
             cacheIdentity: {
               range,
               startDate: customStartDateStr,
               endDate: customEndDateStr,
             },
           }),
-          prisma.savedReport.findMany({
-            where: {
-              organizationId,
-              workspaceId,
-            },
-            orderBy: { updatedAt: 'desc' },
-          }),
-          prisma.dataPoint.findMany({
-            where: recentWhere,
-            select: {
-              id: true,
-              datasetId: true,
-              organizationId: true,
-              workspaceId: true,
-              date: true,
-              category: true,
-              subCategory: true,
-              metric1: true,
-              metric2: true,
-              metric3: true,
-              region: true,
-              channel: true,
-              metadata: true,
-              createdAt: true,
-            },
-            orderBy: { date: 'desc' },
-            take: 15,
-          }),
+          completedIds.length === 0
+            ? Promise.resolve({ rows: [] as unknown[][] })
+            : pool.query({
+                text: `SELECT id, date, category, "subCategory",
+                              metric1::float8, metric2::float8, metric3::float8,
+                              region, channel
+                       FROM "DataPoint"
+                       WHERE ${recentClauses.join(' AND ')}
+                       ORDER BY date DESC, id DESC
+                       LIMIT 15`,
+                values: recentValues,
+                rowMode: 'array',
+              }),
         ])
 
+        const recentPoints: DataPointItem[] = recentRes.rows.map((r) => ({
+          id: r[0] as string,
+          date: r[1] as Date,
+          category: r[2] as string,
+          subCategory: (r[3] as string | null) ?? null,
+          metric1: Number(r[4]) || 0,
+          metric2: Number(r[5]) || 0,
+          metric3: Number(r[6]) || 0,
+          region: (r[7] as string | null) ?? null,
+          channel: (r[8] as string | null) ?? null,
+        }))
+
         const entry: DashboardDataCacheEntry = {
-          analytics: results[0],
-          savedReports: results[1],
-          recentPoints: results[2],
+          analytics,
+          savedReports,
+          recentPoints,
         }
         dashboardDataCache.set(cacheKey, entry)
         return entry
@@ -234,6 +258,7 @@ export default async function DashboardPage({
     datasetId,
     range,
     category,
+    plan,
     customStartDateStr,
     customEndDateStr,
     startDate,
@@ -256,24 +281,6 @@ export default async function DashboardPage({
     )
   }
 
-  // Serialize Prisma Decimal objects to plain numbers for RSC boundary
-  const serializedRecentPoints = recentPoints.map((p) => ({
-    id: p.id,
-    datasetId: p.datasetId,
-    organizationId: p.organizationId,
-    workspaceId: p.workspaceId,
-    date: p.date,
-    category: p.category,
-    subCategory: p.subCategory,
-    metric1: Number(p.metric1) || 0,
-    metric2: Number(p.metric2) || 0,
-    metric3: Number(p.metric3) || 0,
-    region: p.region,
-    channel: p.channel,
-    metadata: p.metadata,
-    createdAt: p.createdAt,
-  }))
-
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -294,8 +301,7 @@ export default async function DashboardPage({
         availableCategories={analytics.availableCategories}
         datasets={analytics.datasets}
         savedReports={savedReports}
-        recentPoints={serializedRecentPoints}
-        currentUser={currentUser}
+        recentPoints={recentPoints}
         isMarketing={analytics.isMarketing}
         canExportCsv={planLimits.canExportCsv}
         retentionInfo={analytics.retentionInfo}

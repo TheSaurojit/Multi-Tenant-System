@@ -4,7 +4,7 @@ import { cookies } from 'next/headers'
 import { redirect } from 'next/navigation'
 import { cache } from 'react'
 import { LRUCache } from 'lru-cache'
-import { prisma } from './db'
+import { prisma, pool } from './db'
 import { Role, Plan, Prisma } from '../../generated/prisma'
 
 export function getJwtSecret(): Uint8Array {
@@ -276,30 +276,67 @@ export const getCurrentUser = cache(async (): Promise<CurrentUser | null> => {
 
     // Memberships are NOT cached across requests so role changes and plan
     // changes take effect immediately without reading stale authorization data.
-    const memberships = await prisma.membership.findMany({
-      where: { userId: user.id },
-      include: {
-        organization: {
-          include: {
-            workspaces: {
-              orderBy: { createdAt: 'asc' },
-            },
-          },
-        },
-      },
+    const membershipResult = await pool.query({
+      text: `SELECT m."organizationId", m.role, o.name, o.slug, o.plan,
+                    w.id, w.name, w.slug, w.description
+             FROM "Membership" m
+             JOIN "Organization" o ON o.id = m."organizationId"
+             LEFT JOIN "Workspace" w ON w."organizationId" = o.id
+             WHERE m."userId" = $1
+             ORDER BY m."createdAt" ASC, w."createdAt" ASC`,
+      values: [user.id],
+      rowMode: 'array',
     })
 
-    if (memberships.length === 0) return null
+    if (membershipResult.rows.length === 0) return null
+
+    const membershipMap = new Map<
+      string,
+      {
+        orgId: string
+        orgName: string
+        orgSlug: string
+        role: Role
+        plan: Plan
+        workspaces: { id: string; name: string; slug: string; description: string | null }[]
+      }
+    >()
+
+    for (const row of membershipResult.rows) {
+      const orgId = row[0] as string
+      let entry = membershipMap.get(orgId)
+      if (!entry) {
+        entry = {
+          orgId,
+          role: row[1] as Role,
+          orgName: row[2] as string,
+          orgSlug: row[3] as string,
+          plan: row[4] as Plan,
+          workspaces: [],
+        }
+        membershipMap.set(orgId, entry)
+      }
+      if (row[5]) {
+        entry.workspaces.push({
+          id: row[5] as string,
+          name: row[6] as string,
+          slug: row[7] as string,
+          description: (row[8] as string | null) ?? null,
+        })
+      }
+    }
+
+    const membershipsList = Array.from(membershipMap.values())
 
     // Determine active org
     const activeOrgCookie = cookieStore.get(ORG_COOKIE_NAME)?.value
     const activeMembership =
-      memberships.find((m) => m.organizationId === activeOrgCookie) ||
-      memberships[0]
+      membershipsList.find((m) => m.orgId === activeOrgCookie) ||
+      membershipsList[0]
 
     // Determine active workspace inside the active org
     const activeWorkspaceCookie = cookieStore.get(WORKSPACE_COOKIE_NAME)?.value
-    const orgWorkspaces = [...(activeMembership.organization.workspaces || [])]
+    const orgWorkspaces = activeMembership.workspaces
     const activeWorkspace =
       orgWorkspaces.find((w) => w.id === activeWorkspaceCookie) ||
       orgWorkspaces[0] ||
@@ -309,7 +346,7 @@ export const getCurrentUser = cache(async (): Promise<CurrentUser | null> => {
     // so this indicates a data problem — never write from this read path.
     if (!activeWorkspace) {
       console.error(
-        `Organization ${activeMembership.organizationId} has no workspace; skipping session construction.`
+        `Organization ${activeMembership.orgId} has no workspace; skipping session construction.`
       )
       return null
     }
@@ -319,25 +356,20 @@ export const getCurrentUser = cache(async (): Promise<CurrentUser | null> => {
       email: user.email,
       name: user.name,
       avatarUrl: user.avatarUrl,
-      activeOrgId: activeMembership.organizationId,
-      activeOrgName: activeMembership.organization.name,
-      activeOrgSlug: activeMembership.organization.slug,
+      activeOrgId: activeMembership.orgId,
+      activeOrgName: activeMembership.orgName,
+      activeOrgSlug: activeMembership.orgSlug,
       activeWorkspaceId: activeWorkspace.id,
       activeWorkspaceName: activeWorkspace.name,
       activeWorkspaceSlug: activeWorkspace.slug,
       role: activeMembership.role,
-      workspaces: orgWorkspaces.map((w) => ({
-        id: w.id,
-        name: w.name,
-        slug: w.slug,
-        description: w.description,
-      })),
-      memberships: memberships.map((m) => ({
-        orgId: m.organizationId,
-        orgName: m.organization.name,
-        orgSlug: m.organization.slug,
+      workspaces: orgWorkspaces,
+      memberships: membershipsList.map((m) => ({
+        orgId: m.orgId,
+        orgName: m.orgName,
+        orgSlug: m.orgSlug,
         role: m.role,
-        plan: m.organization.plan,
+        plan: m.plan,
       })),
     }
   } catch (error: unknown) {

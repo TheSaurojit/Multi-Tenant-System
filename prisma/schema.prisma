@@ -199,6 +199,7 @@ model DataPoint {
   @@index([organizationId, category])
   @@index([workspaceId, date])
   @@index([workspaceId, date(sort: Desc), id(sort: Desc)])
+  @@index([workspaceId, category, date(sort: Desc), id(sort: Desc)])
   @@index([workspaceId, category])
   @@index([datasetId])
 }

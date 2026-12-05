@@ -371,7 +371,9 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 | `npm run build` | Compiles Prisma client and builds the production Next.js application |
 | `npm run start` | Runs the compiled production build |
 | `npm run lint` | Runs ESLint to check code quality |
-| `npm test` | Runs the automated test suite (CSV parsing, RBAC, rate limiting, plan quotas, analytics cache identity, and more) |
+| `npm test` | Runs the automated unit/integration test suite (CSV parsing, RBAC, rate limiting, plan quotas, analytics cache identity, and more) |
+| `npm run test:e2e` | Runs Playwright headless E2E & browser performance tests (`e2e/csv-export.spec.ts`) |
+| `npm run test:e2e:headed` | Runs Playwright E2E tests in a visible Chromium window for visual debugging |
 | `npm run postinstall` | Generates Prisma Client (`prisma generate`) automatically upon `npm install` |
 | `npm run db:up` | Starts the local PostgreSQL container via Docker Compose |
 | `npm run db:down` | Stops the local PostgreSQL container |
@@ -379,22 +381,44 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 | `npm run db:deploy` | Applies production migrations non-interactively (`prisma migrate deploy`) |
 | `npm run db:seed` | Resets and seeds the database with standard demo users, orgs, and datasets |
 | `npm run db:studio` | Launches Prisma Studio GUI on `http://localhost:5555` to view/edit database records |
+| `npm run loadtest:seed` | Provisions 50 demo users across 5 companies with `OWNER`/`ADMIN`/`MEMBER`/`VIEWER` roles and seeds 1M rows per company |
+| `npm run loadtest:run` | Runs k6 50-VU mixed load test (90% dashboard / 10% CSV export) |
+| `npm run loadtest:export` | Runs k6 50-VU CSV export benchmark (`EXPORT_RATIO=1`) |
+| `npm run loadtest:quick` | Runs a 15-second k6 smoke test |
 
-## k6 Performance Test
+## k6 Performance Test & Playwright E2E
 
-Run `scripts/k6-load-test.js` with k6 against a production build (`npm run build`, then `npm start`) and representative database. The default scenario ramps to 50 VUs and sends a 90% dashboard / 10% CSV export mix. The test requires `SESSION_TOKENS` to be a JSON array containing at least one distinct, valid session token per VU; all test users should have export access in the selected organization and workspace. Supply it with `-e SESSION_TOKENS=...` along with `BASE_URL`, `ACTIVE_ORG`, and `ACTIVE_WORKSPACE` as needed. Keep tokens out of source control and logs.
-
-Start the production server with a raised export quota and an explicit connection pool, otherwise a fast run can exhaust the per-user export limit (20 requests / 5 minutes) or the default pool:
+### 1. Seed 50 Multi-Company Users & 1M Rows per Company
+Run the unified seed script (`scripts/seed-loadtest.ts`, which replaces the legacy single-org `create-loadtest-users.ts` and `seed-1m-loadtest.ts` scripts):
 
 ```powershell
+npm run loadtest:seed
+```
+
+This creates **50 demo users** distributed across **5 companies** (`LoadTest Company 1`–`5`, on the `ADVANCED` plan with a `sales-ops` workspace), assigns **`OWNER`**, **`ADMIN`**, **`MEMBER`**, and **`VIEWER`** roles in each company, and seeds **1,000,000 `DataPoint` rows** plus **`DailyRollup` aggregations** per company. It writes per-VU JWT session tokens and org/workspace mappings to gitignored `loadtest-config.json` and `loadtest-tokens.json`.
+
+You can customize the scale with environment variables:
+```powershell
+$env:LOADTEST_USERS = "50"; $env:LOADTEST_COMPANIES = "5"; $env:LOADTEST_ROWS_PER_COMPANY = "1000000"; npm run loadtest:seed
+```
+
+### 2. Start the Production Server
+Build and start Next.js with a raised export rate limit and connection pool so 50 concurrent VUs are not throttled by the per-user export quota (20 requests / 5 minutes):
+
+```powershell
+npm run build
 $env:EXPORT_RATE_LIMIT = "5000"   # load-test only; never lower this in production
-$env:DB_POOL_MAX = "20"
+$env:DB_POOL_MAX = "40"
 npm start
 ```
 
-The export rate limit is enforced by the server, so the server must be started with `EXPORT_RATE_LIMIT` raised. The variable that `scripts/run-loadtest.ps1` sets only affects the script's own process (and the k6 run it launches); it cannot change an already-running server.
+### 3. Run k6 Load Tests & Playwright Verification
+- **Mixed Load (90% dashboard / 10% CSV export):** `npm run loadtest:run`
+- **CSV Export Benchmark (`EXPORT_RATIO=1`):** `npm run loadtest:export`
+- **PowerShell Runner (auto-seeds if tokens are missing/expired):** `.\scripts\run-loadtest.ps1 -Quick -ExportOnly`
+- **Playwright Browser E2E & Download Timing:** `npm run test:e2e` (or `npm run test:e2e:headed` for headed mode)
 
-The thresholds require p95 below 2,000 ms for the combined HTTP requests, dashboard requests, and complete synchronous CSV downloads. Export checks validate the CSV response, and any failed or rate-limited request fails the test. The scenario randomizes the five preset ranges (`last7`, `last30`, `last90`, `ytd`, `all`), three custom ranges, and nine categories, so the export cache is exercised across many filter combinations. `scripts/run-loadtest.ps1` pre-warms every range × category combination before timing starts; without a warm cache, the beginning of the run measures cold builds and a build stampede rather than steady-state latency.
+In `scripts/k6-load-test.js`, export-capable roles (`OWNER`, `ADMIN`, `MEMBER`) stream CSV exports and record `export_duration`, while `VIEWER` VUs hit `/dashboard` (or verify `403 Forbidden` when `-e TEST_RBAC=true` is passed). The scenario randomizes preset ranges (`last7`, `last30`, `last90`, `ytd`, `all`), custom date ranges, and categories.
 
 ---
 

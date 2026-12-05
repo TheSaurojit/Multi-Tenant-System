@@ -711,52 +711,37 @@ async function runTestSuite() {
   // -------------------------------------------------------------------------
   console.log('\n--- Suite 13: CSV Export Streaming, Pool Sizing & Rate Limiting ---')
   {
-    // 1. Database pool max sizing for serverless
-    const defaultPoolMax = parseInt(process.env.DB_POOL_MAX || '5', 10)
-    assert(defaultPoolMax <= 10, 'Connection pool default is safely sized for serverless (<= 10)')
+    const { getDbPoolMax } = await import('../src/lib/db')
+    const { getExportRateLimit } = await import('../src/lib/export-utils')
 
-    // 2. Export rate limit parsing
-    const defaultExportLimit = parseInt(process.env.EXPORT_RATE_LIMIT || '20', 10)
-    assert(defaultExportLimit === 20, 'Default export rate limit is 20 requests per window')
+    // 1. Database pool max sizing via real getDbPoolMax helper
+    assert(getDbPoolMax({}) === 20, 'Connection pool default is 20 when DB_POOL_MAX is unset')
+    assert(getDbPoolMax({ envValue: '10' }) === 10, 'Connection pool respects explicit DB_POOL_MAX')
+    assert(getDbPoolMax({ envValue: '0' }) === 1, 'Connection pool clamps non-positive values to 1')
 
-    // 3. Export rate limit does not give arbitrary loadtest emails an automatic 5000 bypass
-    const getLimitForUser = (email: string) => {
-      return process.env.NODE_ENV === 'test'
-        ? 5000
-        : parseInt(process.env.EXPORT_RATE_LIMIT || '20', 10)
-    }
-    const envRecord = process.env as Record<string, string | undefined>
-    const origEnv = envRecord.NODE_ENV
-    envRecord.NODE_ENV = 'production'
-    delete process.env.EXPORT_RATE_LIMIT
-    const prodLimitForAttacker = getLimitForUser('loadtest_vu_hacker@evil.com')
+    // 2. Export rate limit via real getExportRateLimit helper used by export route
     assert(
-      prodLimitForAttacker === 20,
-      'Email starting with loadtest_vu_ does NOT bypass rate limit in production (capped at 20)'
+      getExportRateLimit({ nodeEnv: 'production' }) === 20,
+      'Default production export rate limit is 20 requests per window'
     )
-    envRecord.NODE_ENV = origEnv
-
-    // 4. Keyset cursor sorting guarantees deterministic descending order
-    const sampleRows = [
-      { date: new Date('2026-11-15T00:00:00Z'), id: 'dp_3' },
-      { date: new Date('2026-11-15T00:00:00Z'), id: 'dp_2' },
-      { date: new Date('2026-11-14T00:00:00Z'), id: 'dp_1' },
-    ]
-    const cursor = sampleRows[0]
-    const isNext = (row: typeof sampleRows[0]) =>
-      row.date < cursor.date || (row.date.getTime() === cursor.date.getTime() && row.id < cursor.id)
-
-    assert(isNext(sampleRows[1]), 'Keyset cursor correctly matches next row with same date and smaller ID')
-    assert(isNext(sampleRows[2]), 'Keyset cursor correctly matches next row with earlier date')
-    assert(!isNext(sampleRows[0]), 'Keyset cursor does not repeat current cursor row')
+    assert(
+      getExportRateLimit({ nodeEnv: 'production', envLimit: '5000' }) === 5000,
+      'Production export rate limit respects explicit EXPORT_RATE_LIMIT'
+    )
+    assert(
+      getExportRateLimit({ nodeEnv: 'test' }) === 5000,
+      'Test environment uses 5000 export rate limit'
+    )
   }
 
   // -------------------------------------------------------------------------
-  // 14. BOUNDED IN-PROCESS CACHES & REAL-TIME PLAN CHECKS
+  // 14. BOUNDED IN-PROCESS CACHES & REAL CSV FORMULA SANITIZATION
   // -------------------------------------------------------------------------
-  console.log('\n--- Suite 14: Bounded In-Process Caches & Real-Time Plan Checks ---')
+  console.log('\n--- Suite 14: Bounded In-Process Caches & Real CSV Formula Sanitization ---')
   {
     const { LRUCache } = await import('lru-cache')
+    const { exportDataPointsToCsv } = await import('../src/lib/analytics-engine')
+    const { CSV_LINE_SQL } = await import('../src/lib/export-utils')
 
     // 1. LRU Cache size eviction
     const cache = new LRUCache<string, string>({ max: 3, ttl: 1000 })
@@ -769,29 +754,39 @@ async function runTestSuite() {
     assert(cache.get('b') === undefined, 'LRU entry b was properly evicted')
     assert(cache.get('d') === '4', 'Newly inserted entry d exists')
 
-    // 2. CSV Value escaping & formula injection mitigation
-    const escapeCsvValue = (val: unknown): string => {
-      if (val === null || val === undefined) return ''
-      let str = String(val)
-      if (/^[=+\-@\t\r]/.test(str)) {
-        str = `'${str}`
-      }
-      if (/[",\r\n]/.test(str)) {
-        return `"${str.replace(/"/g, '""')}"`
-      }
-      return str
-    }
-
-    assert(escapeCsvValue(null) === '', 'null escapes to empty string')
-    assert(escapeCsvValue(undefined) === '', 'undefined escapes to empty string')
-    assert(escapeCsvValue('Simple') === 'Simple', 'Normal string escapes unchanged')
-    assert(escapeCsvValue('Acme, Inc.') === '"Acme, Inc."', 'String with comma is double-quoted')
-    assert(escapeCsvValue('Line 1\nLine 2') === '"Line 1\nLine 2"', 'String with newline is double-quoted')
-    assert(escapeCsvValue('Say "hello"') === '"Say ""hello"""', 'String with double quotes escapes quotes')
-    assert(escapeCsvValue('=1+1') === "'=1+1", 'Formula starting with = is prefixed with single quote')
-    assert(escapeCsvValue('-2+5') === "'-2+5", 'Formula starting with - is prefixed with single quote')
-    assert(escapeCsvValue('@SUM(A1)') === "'@SUM(A1)", 'Formula starting with @ is prefixed with single quote')
-    assert(escapeCsvValue('+cmd|') === "'+cmd|", 'Formula starting with + is prefixed with single quote')
+    // 2. Real CSV export escaping & formula injection mitigation (analytics-engine + export SQL)
+    const exportedCsv = exportDataPointsToCsv([
+      {
+        date: new Date('2026-11-15T00:00:00Z'),
+        category: '=1+1',
+        subCategory: 'Acme, Inc.',
+        metric1: 100,
+        metric2: 50,
+        metric3: 2,
+        region: '@SUM(A1)',
+        channel: '-2+5',
+      },
+      {
+        date: new Date('2026-11-14T00:00:00Z'),
+        category: '+cmd|',
+        subCategory: 'Say "hello"',
+        metric1: 200,
+        metric2: 80,
+        metric3: 4,
+        region: null,
+        channel: 'Direct',
+      },
+    ])
+    assert(exportedCsv.includes("'=1+1"), 'exportDataPointsToCsv prefixes = formula with single quote')
+    assert(exportedCsv.includes("'+cmd|"), 'exportDataPointsToCsv prefixes + formula with single quote')
+    assert(exportedCsv.includes("'@SUM(A1)"), 'exportDataPointsToCsv prefixes @ formula with single quote')
+    assert(exportedCsv.includes("'-2+5"), 'exportDataPointsToCsv prefixes - formula with single quote')
+    assert(exportedCsv.includes('"Acme, Inc."'), 'exportDataPointsToCsv quotes values containing commas')
+    assert(exportedCsv.includes('"Say ""hello"""'), 'exportDataPointsToCsv escapes embedded double quotes')
+    assert(
+      CSV_LINE_SQL.includes('ascii(dp.category) IN (61,43,45,64,9,13)'),
+      'Export SQL expression neutralizes =, +, -, @, tab, CR prefixes'
+    )
 
     // 3. Invalid session tokens are not cached
     const { verifySessionToken } = await import('../src/lib/auth')

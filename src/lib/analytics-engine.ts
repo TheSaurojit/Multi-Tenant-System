@@ -1,7 +1,7 @@
-import { prisma } from './db'
+import { pool, prisma } from './db'
 import Papa from 'papaparse'
 import { getPlanLimits } from './plans'
-import { Prisma } from '../../generated/prisma'
+import { Plan, Prisma } from '../../generated/prisma'
 import { unstable_cache } from 'next/cache'
 
 export interface AnalyticsFilter {
@@ -11,6 +11,8 @@ export interface AnalyticsFilter {
   startDate?: Date
   endDate?: Date
   categories?: string[]
+  plan?: Plan
+  datasets?: DatasetItem[]
   cacheIdentity?: {
     range?: string
     startDate?: string
@@ -120,24 +122,75 @@ export function resolveDateRange(params: {
 }
 
 export async function computeWorkspaceAnalytics(filter: AnalyticsFilter) {
-  const org = await prisma.organization.findUnique({
-    where: { id: filter.organizationId },
-    select: { plan: true },
-  })
+  const [org, allDatasets] = await Promise.all([
+    filter.plan
+      ? Promise.resolve({ plan: filter.plan })
+      : prisma.organization.findUnique({
+          where: { id: filter.organizationId },
+          select: { plan: true },
+        }),
+    filter.datasets
+      ? Promise.resolve(filter.datasets)
+      : prisma.dataset.findMany({
+          where: {
+            organizationId: filter.organizationId,
+            ...(filter.workspaceId ? { workspaceId: filter.workspaceId } : {}),
+          },
+          select: { id: true, name: true, type: true, rowCount: true, status: true, createdAt: true },
+          orderBy: { createdAt: 'desc' },
+        }),
+  ])
+
   const planLimits = getPlanLimits(org?.plan || 'FREE')
   const retentionCutoff = new Date(Date.now() - planLimits.retentionDays * 24 * 60 * 60 * 1000)
 
-  const rollupWhereClause: Prisma.DailyRollupWhereInput = {
-    organizationId: filter.organizationId,
-    dataset: { status: 'COMPLETED' },
-  }
+  const completedDatasets = allDatasets.filter((d) => d.status === 'COMPLETED')
+  const dataset = filter.datasetId && filter.datasetId !== 'all'
+    ? completedDatasets.find((d) => d.id === filter.datasetId) || null
+    : completedDatasets[0] || null
 
-  if (filter.workspaceId) {
-    rollupWhereClause.workspaceId = filter.workspaceId
-  }
+  const targetDatasetIds =
+    filter.datasetId && filter.datasetId !== 'all'
+      ? completedDatasets.some((d) => d.id === filter.datasetId)
+        ? [filter.datasetId]
+        : []
+      : completedDatasets.map((d) => d.id)
 
-  if (filter.datasetId && filter.datasetId !== 'all') {
-    rollupWhereClause.datasetId = filter.datasetId
+  const isMarketing = dataset?.type === 'MARKETING'
+  const primaryLabel = isMarketing ? 'Total Ad Spend' : 'Total Revenue'
+  const secondaryLabel = isMarketing ? 'Impressions / Clicks' : 'Total Costs'
+  const tertiaryLabel = isMarketing ? 'Total Conversions' : 'Units Sold'
+  const efficiencyLabel = isMarketing ? 'Cost per Acquisition' : 'Average Order Value'
+  const efficiencyUnit = '₹'
+
+  if (targetDatasetIds.length === 0) {
+    return {
+      kpis: {
+        primaryLabel,
+        primaryTotal: 0,
+        primaryChange: null,
+        secondaryLabel,
+        secondaryTotal: 0,
+        secondaryChange: null,
+        tertiaryLabel,
+        tertiaryTotal: 0,
+        tertiaryChange: null,
+        efficiencyLabel,
+        efficiencyValue: 0,
+        efficiencyUnit,
+        totalRecords: 0,
+      },
+      timeSeries: [] as TimeSeriesPoint[],
+      categoryBreakdown: [] as CategoryBreakdownPoint[],
+      availableCategories: [] as string[],
+      datasets: allDatasets,
+      isMarketing,
+      retentionInfo: {
+        retentionDays: planLimits.retentionDays,
+        hiddenCount: 0,
+        plan: org?.plan || 'FREE',
+      },
+    }
   }
 
   // Retention limit enforcement: date cannot be older than retentionCutoff
@@ -146,200 +199,147 @@ export async function computeWorkspaceAnalytics(filter: AnalyticsFilter) {
     effectiveStartDate = retentionCutoff
   }
 
-  rollupWhereClause.date = {
-    gte: effectiveStartDate,
-  }
+  const values: unknown[] = [filter.organizationId]
+  const baseClauses: string[] = ['"organizationId" = $1']
 
-  if (filter.endDate) {
-    rollupWhereClause.date.lte = filter.endDate
-  }
-
-  if (filter.categories && filter.categories.length > 0) {
-    rollupWhereClause.category = { in: filter.categories }
-  }
-
-  // 1. High-Performance Rollup Aggregation for Totals & Count
-  const totalsPromise = prisma.dailyRollup.aggregate({
-    where: rollupWhereClause,
-    _sum: {
-      metric1: true,
-      metric2: true,
-      metric3: true,
-      recordCount: true,
-    },
-  })
-
-  // 2. High-Performance Rollup GroupBy for Time Series (scans ~3,650 rows instead of 1M)
-  const timeSeriesPromise = prisma.dailyRollup.groupBy({
-    by: ['date'],
-    where: rollupWhereClause,
-    _sum: {
-      metric1: true,
-      metric2: true,
-      metric3: true,
-    },
-    orderBy: {
-      date: 'asc',
-    },
-  })
-
-  // 3. High-Performance Rollup GroupBy for Category Breakdown
-  const categoryBreakdownPromise = prisma.dailyRollup.groupBy({
-    by: ['category'],
-    where: rollupWhereClause,
-    _sum: {
-      metric1: true,
-    },
-    orderBy: {
-      _sum: {
-        metric1: 'desc',
-      },
-    },
-  })
-
-  // 4. Combined Datasets Lookup (provides datasets and active dataset in 1 fast query)
-  const datasetsPromise = prisma.dataset.findMany({
-    where: {
-      organizationId: filter.organizationId,
-      ...(filter.workspaceId ? { workspaceId: filter.workspaceId } : {}),
-    },
-    select: { id: true, name: true, type: true, rowCount: true, status: true, createdAt: true },
-    orderBy: { createdAt: 'desc' },
-  })
-
-  // 5. Prior Period Aggregate Calculation via DailyRollup
-  let priorPeriodPromise: Promise<{
-    _sum: {
-      metric1: Prisma.Decimal | null
-      metric2: Prisma.Decimal | null
-      metric3: Prisma.Decimal | null
-    }
-  } | null> = Promise.resolve(null)
-
-  if (effectiveStartDate) {
-    const periodEnd = filter.endDate ?? new Date()
-    const durationMs = periodEnd.getTime() - effectiveStartDate.getTime()
-    if (durationMs > 0) {
-      const priorPeriodStart = new Date(effectiveStartDate.getTime() - durationMs)
-      const priorPeriodEnd = effectiveStartDate
-
-      priorPeriodPromise = prisma.dailyRollup.aggregate({
-        where: {
-          organizationId: filter.organizationId,
-          dataset: { status: 'COMPLETED' },
-          ...(filter.workspaceId ? { workspaceId: filter.workspaceId } : {}),
-          ...(filter.datasetId && filter.datasetId !== 'all' ? { datasetId: filter.datasetId } : {}),
-          ...(filter.categories && filter.categories.length > 0 ? { category: { in: filter.categories } } : {}),
-          date: {
-            gte: priorPeriodStart >= retentionCutoff ? priorPeriodStart : retentionCutoff,
-            lt: priorPeriodEnd,
-          },
-        },
-        _sum: {
-          metric1: true,
-          metric2: true,
-          metric3: true,
-        },
-      })
-    }
-  }
-
-  // 6. Count data points hidden specifically by retention cutoff via pre-aggregated DailyRollup
-  const hiddenCountPromise = prisma.dailyRollup.aggregate({
-    where: {
-      organizationId: filter.organizationId,
-      dataset: { status: 'COMPLETED' },
-      ...(filter.workspaceId ? { workspaceId: filter.workspaceId } : {}),
-      ...(filter.datasetId && filter.datasetId !== 'all' ? { datasetId: filter.datasetId } : {}),
-      date: {
-        lt: retentionCutoff,
-      },
-    },
-    _sum: {
-      recordCount: true,
-    },
-  })
-
-  // 7. Retention-Aware Available Categories via DailyRollup
-  const availableCategoriesWhere: Prisma.DailyRollupWhereInput = {
-    organizationId: filter.organizationId,
-    dataset: { status: 'COMPLETED' },
-    date: {
-      gte: retentionCutoff,
-    },
-  }
   if (filter.workspaceId) {
-    availableCategoriesWhere.workspaceId = filter.workspaceId
-  }
-  if (filter.datasetId && filter.datasetId !== 'all') {
-    availableCategoriesWhere.datasetId = filter.datasetId
+    values.push(filter.workspaceId)
+    baseClauses.push(`"workspaceId" = $${values.length}`)
   }
 
-  const availableCategoriesPromise = prisma.dailyRollup.groupBy({
-    by: ['category'],
-    where: availableCategoriesWhere,
-    orderBy: {
-      category: 'asc',
-    },
-  })
+  if (targetDatasetIds.length === 1) {
+    values.push(targetDatasetIds[0])
+    baseClauses.push(`"datasetId" = $${values.length}`)
+  } else {
+    values.push(targetDatasetIds)
+    baseClauses.push(`"datasetId" = ANY($${values.length}::text[])`)
+  }
 
-  // Execute all independent queries concurrently via Promise.all
-  const [
-    totals,
-    timeSeriesGroups,
-    categoryGroups,
-    priorPeriodTotals,
-    allDatasets,
-    hiddenCountResult,
-    availableCategoriesGroups,
-  ] = await Promise.all([
-    totalsPromise,
-    timeSeriesPromise,
-    categoryBreakdownPromise,
-    priorPeriodPromise,
-    datasetsPromise,
-    hiddenCountPromise,
-    availableCategoriesPromise,
-  ])
+  values.push(effectiveStartDate)
+  const startParam = `$${values.length}`
 
-  const completedDatasets = allDatasets.filter((d) => d.status === 'COMPLETED')
-  const dataset = filter.datasetId && filter.datasetId !== 'all'
-    ? completedDatasets.find((d) => d.id === filter.datasetId) || null
-    : completedDatasets[0] || null
+  values.push(retentionCutoff)
+  const retentionParam = `$${values.length}`
 
-  const availableCategories = availableCategoriesGroups
-    .map((g) => g.category)
-    .filter(Boolean)
-  const hiddenCount = Number(hiddenCountResult._sum.recordCount || 0)
+  const curClauses: string[] = [`date >= ${startParam}`]
+  if (filter.endDate) {
+    values.push(filter.endDate)
+    curClauses.push(`date <= $${values.length}`)
+  }
 
+  let catClause = ''
+  if (filter.categories && filter.categories.length > 0) {
+    values.push(filter.categories)
+    catClause = ` AND category = ANY($${values.length}::text[])`
+  }
+
+  const periodEnd = filter.endDate ?? new Date()
+  const durationMs = periodEnd.getTime() - effectiveStartDate.getTime()
+  let priorCte = 'prior AS (SELECT NULL::float8 AS m1, NULL::float8 AS m2, NULL::float8 AS m3)'
+  if (durationMs > 0) {
+    const rawPriorStart = new Date(effectiveStartDate.getTime() - durationMs)
+    const priorStart = rawPriorStart >= retentionCutoff ? rawPriorStart : retentionCutoff
+    values.push(priorStart)
+    const priorStartParam = `$${values.length}`
+    priorCte = `prior AS (
+      SELECT COALESCE(SUM(metric1), 0)::float8 AS m1,
+             COALESCE(SUM(metric2), 0)::float8 AS m2,
+             COALESCE(SUM(metric3), 0)::float8 AS m3
+      FROM base
+      WHERE date >= ${priorStartParam} AND date < ${startParam}${catClause}
+    )`
+  }
+
+  // Single CTE over DailyRollup replaces 6 separate Prisma queries and eliminates Dataset JOINs.
+  const cteSql = `
+    WITH base AS (
+      SELECT date, category, metric1, metric2, metric3, "recordCount"
+      FROM "DailyRollup"
+      WHERE ${baseClauses.join(' AND ')}
+    ),
+    cur AS (
+      SELECT date, category, metric1, metric2, metric3, "recordCount"
+      FROM base
+      WHERE ${curClauses.join(' AND ')}${catClause}
+    ),
+    ts AS (
+      SELECT json_agg(t ORDER BY t.date ASC) AS rows FROM (
+        SELECT to_char(date, 'YYYY-MM-DD') AS date,
+               SUM(metric1)::float8 AS m1,
+               SUM(metric2)::float8 AS m2,
+               SUM(metric3)::float8 AS m3,
+               SUM("recordCount")::int AS rc
+        FROM cur
+        GROUP BY date
+      ) t
+    ),
+    cats AS (
+      SELECT json_agg(c ORDER BY c.total DESC) AS rows FROM (
+        SELECT category, SUM(metric1)::float8 AS total
+        FROM cur
+        GROUP BY category
+      ) c
+    ),
+    ${priorCte},
+    hidden AS (
+      SELECT COALESCE(SUM("recordCount"), 0)::int AS cnt
+      FROM base
+      WHERE date < ${retentionParam}
+    ),
+    avail AS (
+      SELECT array_agg(DISTINCT category ORDER BY category ASC) AS cats
+      FROM base
+      WHERE date >= ${retentionParam}
+    )
+    SELECT
+      (SELECT rows FROM ts) AS ts,
+      (SELECT rows FROM cats) AS cats,
+      (SELECT row_to_json(prior) FROM prior) AS prior,
+      (SELECT cnt FROM hidden) AS hidden_cnt,
+      (SELECT cats FROM avail) AS avail_cats
+  `
+
+  interface RollupCteRow {
+    ts: Array<{ date: string; m1: number; m2: number; m3: number; rc: number }> | null
+    cats: Array<{ category: string; total: number }> | null
+    prior: { m1: number | null; m2: number | null; m3: number | null } | null
+    hidden_cnt: number | null
+    avail_cats: string[] | null
+  }
+
+  const cteResult = await pool.query<RollupCteRow>({ text: cteSql, values })
+  const row = cteResult.rows[0]
+
+  const timeSeriesGroups = row?.ts || []
+  const categoryGroups = row?.cats || []
+  const availableCategories = (row?.avail_cats || []).filter(Boolean)
+  const hiddenCount = Number(row?.hidden_cnt || 0)
   const datasets = allDatasets
 
-  const isMarketing = dataset?.type === 'MARKETING'
+  let primaryTotal = 0
+  let secondaryTotal = 0
+  let tertiaryTotal = 0
+  let totalRecords = 0
 
-  // Metric Labels based on dataset type
-  const primaryLabel = isMarketing ? 'Total Ad Spend' : 'Total Revenue'
-  const secondaryLabel = isMarketing ? 'Impressions / Clicks' : 'Total Costs'
-  const tertiaryLabel = isMarketing ? 'Total Conversions' : 'Units Sold'
-  const efficiencyLabel = isMarketing ? 'Cost per Acquisition' : 'Average Order Value'
-  const efficiencyUnit = '₹'
+  const timeSeries: TimeSeriesPoint[] = timeSeriesGroups.map((g) => {
+    const m1 = Number(g.m1 || 0)
+    const m2 = Number(g.m2 || 0)
+    const m3 = Number(g.m3 || 0)
+    const rc = Number(g.rc || 0)
+    primaryTotal += m1
+    secondaryTotal += m2
+    tertiaryTotal += m3
+    totalRecords += rc
+    return {
+      date: g.date,
+      metric1: Math.round(m1 * 100) / 100,
+      metric2: Math.round(m2 * 100) / 100,
+      metric3: Math.round(m3 * 100) / 100,
+    }
+  })
 
-  // Extract totals safely from Decimal sums
-  const primaryTotal = Number(totals._sum.metric1 || 0)
-  const secondaryTotal = Number(totals._sum.metric2 || 0)
-  const tertiaryTotal = Number(totals._sum.metric3 || 0)
-  const totalRecords = Number(totals._sum.recordCount || 0)
-
-  // Transform daily time-series
-  const timeSeries: TimeSeriesPoint[] = timeSeriesGroups.map((g) => ({
-    date: g.date.toISOString().split('T')[0],
-    metric1: Math.round(Number(g._sum.metric1 || 0) * 100) / 100,
-    metric2: Math.round(Number(g._sum.metric2 || 0) * 100) / 100,
-    metric3: Math.round(Number(g._sum.metric3 || 0) * 100) / 100,
-  }))
-
-  // Transform category breakdown
   const categoryBreakdown: CategoryBreakdownPoint[] = categoryGroups.map((cg) => {
-    const catTotal = Number(cg._sum.metric1 || 0)
+    const catTotal = Number(cg.total || 0)
     return {
       category: cg.category || 'Other',
       total: Math.round(catTotal * 100) / 100,
@@ -347,7 +347,6 @@ export async function computeWorkspaceAnalytics(filter: AnalyticsFilter) {
     }
   })
 
-  // Efficiency calculation
   let efficiencyValue = 0
   if (isMarketing) {
     efficiencyValue = tertiaryTotal > 0 ? primaryTotal / tertiaryTotal : 0
@@ -355,15 +354,14 @@ export async function computeWorkspaceAnalytics(filter: AnalyticsFilter) {
     efficiencyValue = tertiaryTotal > 0 ? primaryTotal / tertiaryTotal : (totalRecords > 0 ? primaryTotal / totalRecords : 0)
   }
 
-  // True Period-over-period comparison (compare with previous adjacent window of identical duration)
   let primaryChange: number | null = null
   let secondaryChange: number | null = null
   let tertiaryChange: number | null = null
 
-  if (priorPeriodTotals?._sum) {
-    const priorPrimary = Number(priorPeriodTotals._sum.metric1 || 0)
-    const priorSecondary = Number(priorPeriodTotals._sum.metric2 || 0)
-    const priorTertiary = Number(priorPeriodTotals._sum.metric3 || 0)
+  if (row?.prior && row.prior.m1 !== null) {
+    const priorPrimary = Number(row.prior.m1 || 0)
+    const priorSecondary = Number(row.prior.m2 || 0)
+    const priorTertiary = Number(row.prior.m3 || 0)
 
     if (priorPrimary > 0) {
       primaryChange = Math.round(((primaryTotal - priorPrimary) / priorPrimary) * 1000) / 10
