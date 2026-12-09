@@ -9,6 +9,7 @@ interface LogAuditParams {
   entityType: string
   entityId?: string | null
   details?: Record<string, unknown> | null
+  throwOnError?: boolean
 }
 
 export async function logAuditEvent({
@@ -18,6 +19,7 @@ export async function logAuditEvent({
   entityType,
   entityId,
   details,
+  throwOnError = false,
 }: LogAuditParams) {
   try {
     const clientIp = await getClientIp()
@@ -35,5 +37,8 @@ export async function logAuditEvent({
     })
   } catch (error) {
     console.error('Failed to write audit log:', error)
+    if (throwOnError) {
+      throw error
+    }
   }
 }

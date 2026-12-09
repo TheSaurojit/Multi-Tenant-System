@@ -761,6 +761,21 @@ async function runTestSuite() {
       getExportRateLimit({ nodeEnv: 'test' }) === 5000,
       'Test environment uses 5000 export rate limit'
     )
+
+    // 4. Strict audit logging re-throws when throwOnError is true
+    const { logAuditEvent } = await import('../src/lib/audit')
+    let auditThrew = false
+    try {
+      await logAuditEvent({
+        organizationId: 'non-existent-org-id-for-test',
+        action: 'SETTINGS_UPDATED',
+        entityType: 'Workspace',
+        throwOnError: true,
+      })
+    } catch {
+      auditThrew = true
+    }
+    assert(auditThrew, 'logAuditEvent with throwOnError: true re-throws on DB failure')
   }
 
   // -------------------------------------------------------------------------

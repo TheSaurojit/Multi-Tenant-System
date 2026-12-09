@@ -76,21 +76,6 @@ export async function GET(req: NextRequest) {
       effectiveStartDate = retentionCutoff
     }
 
-    // Fire audit logging asynchronously without blocking the export response.
-    logAuditEvent({
-      organizationId: user.activeOrgId,
-      userId: user.id,
-      action: 'SETTINGS_UPDATED',
-      entityType: 'Workspace',
-      entityId: user.activeWorkspaceId,
-      details: {
-        event: 'CSV_EXPORT',
-        filters: rawParams,
-      },
-    }).catch((err) => {
-      console.error('Audit log failed for CSV export:', err)
-    })
-
     // Identify target completed dataset(s) upfront.
     let completedDatasets: Array<[string, string]> = []
     let allWorkspaceDatasetsCompleted = false
@@ -143,6 +128,24 @@ export async function GET(req: NextRequest) {
         { error: 'Export capacity is currently full. Please retry shortly.' },
         { status: 429, headers: { 'Retry-After': '2' } }
       )
+    }
+
+    try {
+      await logAuditEvent({
+        organizationId: user.activeOrgId,
+        userId: user.id,
+        action: 'SETTINGS_UPDATED',
+        entityType: 'Workspace',
+        entityId: user.activeWorkspaceId,
+        details: {
+          event: 'CSV_EXPORT',
+          filters: rawParams,
+        },
+        throwOnError: true,
+      })
+    } catch (auditErr) {
+      releaseSlot()
+      throw auditErr
     }
 
     let client: PoolClient
