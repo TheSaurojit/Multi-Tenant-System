@@ -16,6 +16,34 @@ export function getExportRateLimit(options?: {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 20
 }
 
+export function getExportConcurrencyMax(options?: { envValue?: string }): number {
+  const raw = options ? options.envValue : process.env.EXPORT_CONCURRENCY_MAX
+  const parsed = parseInt(raw || '20', 10)
+  return Math.max(1, Number.isFinite(parsed) ? parsed : 20)
+}
+
+export function createExportSemaphore(maxConcurrent: number) {
+  let active = 0
+  return {
+    tryAcquire(): (() => void) | null {
+      if (active >= maxConcurrent) {
+        return null
+      }
+      active += 1
+      let released = false
+      return () => {
+        if (!released) {
+          released = true
+          active = Math.max(0, active - 1)
+        }
+      }
+    },
+    get activeCount() {
+      return active
+    },
+  }
+}
+
 /**
  * Pure ascii/strpos CSV escaping + formula-injection neutralization in SQL
  * without regex overhead so Postgres avoids per-row regex compilation.

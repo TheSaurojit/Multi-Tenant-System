@@ -1,14 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server'
+import type { PoolClient } from 'pg'
 import { to as copyTo } from 'pg-copy-streams'
 import { requireAuthUser } from '@/lib/auth'
-import { pool } from '@/lib/db'
+import { pool, exportPool } from '@/lib/db'
 import { assertPermission } from '@/lib/permissions'
 import { checkRateLimit } from '@/lib/rate-limit'
 import { getPlanLimits } from '@/lib/plans'
 import { ExportCsvFilterSchema } from '@/lib/validations'
 import { resolveDateRange } from '@/lib/analytics-engine'
 import { logAuditEvent } from '@/lib/audit'
-import { COPY_SELECT_COLUMNS_SQL, getExportRateLimit } from '@/lib/export-utils'
+import {
+  COPY_SELECT_COLUMNS_SQL,
+  createExportSemaphore,
+  getExportConcurrencyMax,
+  getExportRateLimit,
+} from '@/lib/export-utils'
+
+const exportSemaphore = createExportSemaphore(getExportConcurrencyMax())
 
 export async function GET(req: NextRequest) {
   try {
@@ -129,12 +137,28 @@ export async function GET(req: NextRequest) {
       return new Response(headerRow, { status: 200, headers: responseHeaders })
     }
 
-    const client = await pool.connect()
+    const releaseSlot = exportSemaphore.tryAcquire()
+    if (!releaseSlot) {
+      return NextResponse.json(
+        { error: 'Export capacity is currently full. Please retry shortly.' },
+        { status: 429, headers: { 'Retry-After': '2' } }
+      )
+    }
+
+    let client: PoolClient
+    try {
+      client = await exportPool.connect()
+    } catch (connectErr) {
+      releaseSlot()
+      throw connectErr
+    }
+
     let released = false
     const releaseClient = (destroy = false) => {
       if (!released) {
         released = true
         client.release(destroy)
+        releaseSlot()
       }
     }
 

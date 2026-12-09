@@ -711,15 +711,44 @@ async function runTestSuite() {
   // -------------------------------------------------------------------------
   console.log('\n--- Suite 13: CSV Export Streaming, Pool Sizing & Rate Limiting ---')
   {
-    const { getDbPoolMax } = await import('../src/lib/db')
-    const { getExportRateLimit } = await import('../src/lib/export-utils')
+    const { getDbPoolMax, getExportPoolMax } = await import('../src/lib/db')
+    const {
+      getExportRateLimit,
+      getExportConcurrencyMax,
+      createExportSemaphore,
+    } = await import('../src/lib/export-utils')
 
-    // 1. Database pool max sizing via real getDbPoolMax helper
+    // 1. Database pool max sizing via real getDbPoolMax / getExportPoolMax helpers
     assert(getDbPoolMax({}) === 20, 'Connection pool default is 20 when DB_POOL_MAX is unset')
     assert(getDbPoolMax({ envValue: '10' }) === 10, 'Connection pool respects explicit DB_POOL_MAX')
     assert(getDbPoolMax({ envValue: '0' }) === 1, 'Connection pool clamps non-positive values to 1')
 
-    // 2. Export rate limit via real getExportRateLimit helper used by export route
+    assert(getExportPoolMax({}) === 10, 'Export pool default is 10 when DB_EXPORT_POOL_MAX is unset')
+    assert(getExportPoolMax({ envValue: '3' }) === 3, 'Export pool respects explicit DB_EXPORT_POOL_MAX')
+    assert(getExportPoolMax({ envValue: '0' }) === 1, 'Export pool clamps non-positive values to 1')
+
+    // 2. Export concurrency semaphore
+    assert(getExportConcurrencyMax({}) === 20, 'Export concurrency default is 20')
+    assert(getExportConcurrencyMax({ envValue: '4' }) === 4, 'Export concurrency respects explicit env')
+    assert(getExportConcurrencyMax({ envValue: '0' }) === 1, 'Export concurrency clamps non-positive values to 1')
+
+    const sem = createExportSemaphore(2)
+    const rel1 = sem.tryAcquire()
+    const rel2 = sem.tryAcquire()
+    const rel3 = sem.tryAcquire()
+    assert(rel1 !== null && rel2 !== null, 'Semaphore acquires up to maxConcurrent slots')
+    assert(rel3 === null, 'Semaphore rejects acquisition when full')
+    assert(sem.activeCount === 2, 'Semaphore tracks activeCount accurately')
+    rel1!()
+    rel1!() // idempotent release
+    assert(sem.activeCount === 1, 'Semaphore release is idempotent and decrements once')
+    const rel4 = sem.tryAcquire()
+    assert(rel4 !== null, 'Semaphore allows new acquisition after release')
+    rel2!()
+    rel4!()
+    assert(sem.activeCount === 0, 'Semaphore returns to 0 active after all releases')
+
+    // 3. Export rate limit via real getExportRateLimit helper used by export route
     assert(
       getExportRateLimit({ nodeEnv: 'production' }) === 20,
       'Default production export rate limit is 20 requests per window'

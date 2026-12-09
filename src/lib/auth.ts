@@ -377,7 +377,9 @@ export const getCurrentUser = cache(async (): Promise<CurrentUser | null> => {
       throw error
     }
     console.error('Failed to get current user:', error)
-    return null
+    // Re-throw DB/infrastructure errors so a busy database never turns a
+    // valid session into a 401/redirect.
+    throw error
   }
 })
 
