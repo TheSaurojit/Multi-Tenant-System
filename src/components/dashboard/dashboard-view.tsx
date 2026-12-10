@@ -139,7 +139,7 @@ export function DashboardView({
 
   const updateFilters = (key: string, value: string) => {
     const params = new URLSearchParams(searchParams.toString())
-    if (value === 'all' || !value) {
+    if (!value || (value === 'all' && key !== 'range')) {
       params.delete(key)
     } else {
       params.set(key, value)

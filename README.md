@@ -1,6 +1,6 @@
 # 🚀 Enterprise Multi-Tenant SaaS Business Analytics Platform
 
-[![Next.js 16](https://img.shields.io/badge/Next.js-16.3-black?style=for-the-badge&logo=next.js)](https://nextjs.org/)
+[![Next.js 16](https://img.shields.io/badge/Next.js-16.4-black?style=for-the-badge&logo=next.js)](https://nextjs.org/)
 [![React 19](https://img.shields.io/badge/React-19.2-blue?style=for-the-badge&logo=react)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0-3178C6?style=for-the-badge&logo=typescript)](https://www.typescriptlang.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791?style=for-the-badge&logo=postgresql)](https://www.postgresql.org/)
@@ -102,7 +102,7 @@ It enables companies (Organizations) and their teams to upload business CSV data
 
 | Layer | Technology |
 |---|---|
-| **Framework** | Next.js 16.3 (App Router, Server Actions, Server Components, Route Handlers) |
+| **Framework** | Next.js 16.4 (App Router, Server Actions, Server Components, Route Handlers) |
 | **Language & UI** | TypeScript 5, React 19, Tailwind CSS v4, Lucide React Icons |
 | **Data Visualization** | Recharts (Line, Bar, Area, Distribution charts) |
 | **Database & ORM** | PostgreSQL 16 with Prisma ORM 7.10 |
@@ -183,9 +183,10 @@ FORCE_HTTPS="false"                  # Set to "true" behind TLS-terminating reve
 ```
 
 > [!IMPORTANT]
-> **Reverse Proxy & Client IP Configuration (`TRUSTED_IP_HEADER` & `FORCE_HTTPS`):**  
+> **Reverse Proxy, Compression & Client IP Configuration (`TRUSTED_IP_HEADER` & `FORCE_HTTPS`):**  
 > In production environments (Docker, VPS, Kubernetes, AWS, Nginx, Cloudflare), set `TRUSTED_IP_HEADER` to the header provided by your ingress proxy. This allows per-IP rate-limiting and security audit logs to track real client IPs accurately. On Vercel, this is auto-detected via `x-vercel-forwarded-for`. If unconfigured in production, startup will fail with a clear prompt to prevent security misconfigurations.  
-> Set `FORCE_HTTPS="true"` if your reverse proxy terminates TLS while the upstream Node service runs on plain HTTP, ensuring HSTS and CSP `upgrade-insecure-requests` are applied.
+> Set `FORCE_HTTPS="true"` if your reverse proxy terminates TLS while the upstream Node service runs on plain HTTP, ensuring HSTS and CSP `upgrade-insecure-requests` are applied.  
+> `next.config.ts` sets `compress: false` so multi-MB CSV export streams don't saturate Node's event loop; enable gzip/brotli compression at your reverse proxy or CDN.
 
 ### 3. Start PostgreSQL Database
 Choose  local Docker  database:
@@ -348,13 +349,16 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 │   │   ├── audit.ts              # Immutable audit logging helper
 │   │   ├── auth.ts               # Session verification & password hashing
 │   │   ├── csv-parser.ts         # PapaParse engine & schema validation
-│   │   ├── db.ts                 # Prisma Client singleton
+│   │   ├── db.ts                 # Prisma Client & pg pools (pool + exportPool)
 │   │   ├── email.ts              # Resend transactional email delivery & dev console fallback
+│   │   ├── export-utils.ts       # CSV export rate limit, concurrency semaphore & SQL formula escaping
 │   │   ├── feature-limits.ts     # Plan quota gatekeeping logic
 │   │   ├── permissions.ts        # RBAC role-to-permission mapping
 │   │   ├── plans.ts              # Plan configurations & pricing metadata
 │   │   ├── rate-limit.ts         # Sliding-window rate limiting protection
-│   │   └── stripe.ts             # Stripe SDK, checkout & portal session generators
+│   │   ├── request-ip.ts         # Trusted proxy client IP extraction
+│   │   ├── stripe.ts             # Stripe SDK, checkout & portal session generators
+│   │   └── validations.ts        # Zod schemas for auth, filters, datasets & reports
 │   └── proxy.ts                  # Edge security middleware & route protection
 ├── .env.example                  # Environment variable reference template
 ├── docker-compose.yml            # Local PostgreSQL Docker configuration
@@ -403,12 +407,11 @@ $env:LOADTEST_USERS = "50"; $env:LOADTEST_COMPANIES = "5"; $env:LOADTEST_ROWS_PE
 ```
 
 ### 2. Start the Production Server
-Build and start Next.js with a raised export rate limit and connection pool so 50 concurrent VUs are not throttled by the per-user export quota (20 requests / 5 minutes):
+Build and start Next.js with a raised export rate limit so 50 concurrent VUs are not throttled by the per-user export quota (20 requests / 5 minutes). Connection pools default to `DB_POOL_MAX=20` and `DB_EXPORT_POOL_MAX=10` (with `EXPORT_CONCURRENCY_MAX` defaulting to `min(3, DB_EXPORT_POOL_MAX)`):
 
 ```powershell
 npm run build
 $env:EXPORT_RATE_LIMIT = "5000"   # load-test only; never lower this in production
-$env:DB_POOL_MAX = "40"
 npm start
 ```
 

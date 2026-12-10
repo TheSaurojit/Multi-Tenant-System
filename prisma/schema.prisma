@@ -197,9 +197,13 @@ model DataPoint {
 
   @@index([organizationId, date])
   @@index([organizationId, category])
-  @@index([workspaceId, date])
-  @@index([workspaceId, date(sort: Desc), id(sort: Desc)])
-  @@index([workspaceId, category, date(sort: Desc), id(sort: Desc)])
+  // Covering index for CSV export keyset scan. The trailing columns are declared here so
+  // `prisma migrate diff` matches the DB index, while the actual Postgres `INCLUDE (...)`
+  // clause is managed via raw SQL in prisma/migrations/20261209000000_add_export_covering_index/migration.sql.
+  @@index([workspaceId, date(sort: Desc), id(sort: Desc), category, subCategory, metric1, metric2, metric3, region, channel, organizationId], map: "DataPoint_workspaceId_date_id_export_idx")
+  // Covering index for category-filtered CSV export keyset scan (`INCLUDE (...)` managed in
+  // prisma/migrations/20261210000000_add_category_export_covering_index/migration.sql).
+  @@index([workspaceId, category, date(sort: Desc), id(sort: Desc), subCategory, metric1, metric2, metric3, region, channel, organizationId], map: "DataPoint_workspaceId_cat_date_id_export_idx")
   @@index([workspaceId, category])
   @@index([datasetId])
 }

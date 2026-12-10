@@ -115,6 +115,71 @@ test.describe('Multi-Tenant CSV Export E2E & Browser Performance', () => {
     await context.close()
   })
 
+  test('OWNER exports CSV for last7, last30, last90, and all ranges and prints CSV content', async ({ browser }) => {
+    const exporter = config.vus.find((v) => v.role === 'OWNER') || config.vus.find((v) => v.canExport)
+    expect(exporter).toBeTruthy()
+
+    const context = await browser.newContext({ acceptDownloads: true })
+    await authenticateContext(context, exporter!, baseURL)
+    const page = await context.newPage()
+
+    await page.goto('/dashboard?range=last30', { waitUntil: 'networkidle' })
+    await expect(page).toHaveURL(/\/dashboard/, { timeout: 5000 })
+
+    const ranges: Array<{ value: 'last7' | 'last30' | 'last90' | 'all'; maxDaysAgo: number | null }> = [
+      { value: 'last7', maxDaysAgo: 7 },
+      { value: 'last30', maxDaysAgo: 30 },
+      { value: 'last90', maxDaysAgo: 90 },
+      { value: 'all', maxDaysAgo: null },
+    ]
+    const counts: Record<string, number> = {}
+
+    for (const { value, maxDaysAgo } of ranges) {
+      const rangeSelect = page.getByLabel('Filter by date range')
+      await rangeSelect.selectOption(value)
+      await expect(page).toHaveURL(new RegExp(`range=${value}`))
+      await expect(rangeSelect).toHaveValue(value)
+
+      const exportBtn = page.getByRole('button', { name: 'Export CSV' })
+      await expect(exportBtn).toBeEnabled()
+
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        exportBtn.click(),
+      ])
+      const downloadPath = await download.path()
+      expect(downloadPath).toBeTruthy()
+
+      const content = fs.readFileSync(downloadPath!, 'utf-8')
+      const lines = content.trim().split(/\r?\n/)
+      const dataRows = lines.slice(1)
+      counts[value] = dataRows.length
+
+      expect(lines[0]).toMatch(/^Date,Category,SubCategory,/)
+      expect(dataRows.length).toBeGreaterThan(0)
+
+      if (maxDaysAgo !== null) {
+        // Allow 1 day slack for UTC vs local timezone boundary in to_char(dp.date, 'YYYY-MM-DD')
+        const cutoff = new Date(Date.now() - (maxDaysAgo + 1) * 24 * 60 * 60 * 1000)
+          .toISOString()
+          .slice(0, 10)
+        const outOfRange = dataRows.filter((row) => row.slice(0, 10) < cutoff)
+        expect(outOfRange).toEqual([])
+      }
+
+      console.log(
+        `\n[CSV Content range=${value}] dataRows=${dataRows.length}\n` +
+          lines.slice(0, 6).join('\n')
+      )
+    }
+
+    expect(counts.last7).toBeLessThanOrEqual(counts.last30)
+    expect(counts.last30).toBeLessThanOrEqual(counts.last90)
+    expect(counts.last90).toBeLessThanOrEqual(counts.all)
+
+    await context.close()
+  })
+
   test('VIEWER role can view dashboard but is blocked (403) from CSV export', async ({ browser }) => {
     const viewer = config.vus.find((v) => v.role === 'VIEWER')
     expect(viewer).toBeTruthy()

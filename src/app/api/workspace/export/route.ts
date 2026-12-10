@@ -130,23 +130,19 @@ export async function GET(req: NextRequest) {
       )
     }
 
-    try {
-      await logAuditEvent({
-        organizationId: user.activeOrgId,
-        userId: user.id,
-        action: 'SETTINGS_UPDATED',
-        entityType: 'Workspace',
-        entityId: user.activeWorkspaceId,
-        details: {
-          event: 'CSV_EXPORT',
-          filters: rawParams,
-        },
-        throwOnError: true,
-      })
-    } catch (auditErr) {
-      releaseSlot()
-      throw auditErr
-    }
+    // Fire-and-forget inside request context so audit logging runs in parallel
+    // with exportPool.connect() + COPY instead of blocking export TTFB.
+    void logAuditEvent({
+      organizationId: user.activeOrgId,
+      userId: user.id,
+      action: 'SETTINGS_UPDATED',
+      entityType: 'Workspace',
+      entityId: user.activeWorkspaceId,
+      details: {
+        event: 'CSV_EXPORT',
+        filters: rawParams,
+      },
+    })
 
     let client: PoolClient
     try {
@@ -205,23 +201,41 @@ export async function GET(req: NextRequest) {
 
       const copyStream = client.query(copyTo(copySql))
       const encoder = new TextEncoder()
+      const FLUSH_THRESHOLD = 64 * 1024
+      let pendingChunks: Buffer[] = []
+      let pendingBytes = 0
 
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
           let closed = false
 
+          const flushPending = () => {
+            if (pendingBytes === 0) return
+            const out = pendingChunks.length === 1 ? pendingChunks[0] : Buffer.concat(pendingChunks, pendingBytes)
+            pendingChunks = []
+            pendingBytes = 0
+            controller.enqueue(out)
+          }
+
           // Emit CSV header immediately so first bytes arrive right away.
           controller.enqueue(encoder.encode(headerRow))
 
           copyStream.on('data', (chunk: Buffer) => {
-            if (!closed) {
-              controller.enqueue(new Uint8Array(chunk))
+            if (closed) return
+            pendingChunks.push(chunk)
+            pendingBytes += chunk.length
+            if (pendingBytes >= FLUSH_THRESHOLD) {
+              flushPending()
+              if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+                copyStream.pause()
+              }
             }
           })
 
           copyStream.on('end', () => {
             releaseClient(false)
             if (!closed) {
+              flushPending()
               closed = true
               controller.close()
             }
@@ -229,6 +243,8 @@ export async function GET(req: NextRequest) {
 
           copyStream.on('error', (err: Error) => {
             console.error('[Export COPY Stream Error]', err)
+            pendingChunks = []
+            pendingBytes = 0
             releaseClient(true)
             if (!closed) {
               closed = true
@@ -236,7 +252,12 @@ export async function GET(req: NextRequest) {
             }
           })
         },
+        pull() {
+          copyStream.resume()
+        },
         cancel() {
+          pendingChunks = []
+          pendingBytes = 0
           copyStream.destroy()
           releaseClient(true)
         },

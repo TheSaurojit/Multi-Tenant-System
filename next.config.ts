@@ -26,6 +26,9 @@ const contentSecurityPolicy = [
 
 const nextConfig: NextConfig = {
   reactCompiler: true,
+  // Offload HTTP compression to the reverse proxy/CDN so multi-MB CSV export
+  // streams do not saturate Node's event loop / zlib threads.
+  compress: false,
   serverExternalPackages: ["@prisma/adapter-pg", "pg", "pg-copy-streams", "bcryptjs"],
   poweredByHeader: false,
   experimental: {

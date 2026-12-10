@@ -11,6 +11,21 @@ jobs:
     name: Typecheck, Test & Build
     runs-on: ubuntu-latest
 
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     env:
       JWT_SECRET: "ci-dummy-jwt-secret-with-minimum-32-characters"
       DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/test?schema=public"
@@ -31,6 +46,11 @@ jobs:
 
       - name: Generate Prisma Client
         run: npx prisma generate
+
+      - name: Apply Migrations & Check Schema Drift
+        run: |
+          npx prisma migrate deploy
+          npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
 
       - name: Type Check (TypeScript)
         run: npx tsc --noEmit

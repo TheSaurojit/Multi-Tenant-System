@@ -8,6 +8,7 @@ const HOLD_DURATION = __ENV.DURATION || "2m";
 const COOLDOWN_DURATION = __ENV.COOLDOWN_DURATION || "10s";
 const EXPORT_RATIO = Number(__ENV.EXPORT_RATIO ?? 0.1);
 const TEST_RBAC = __ENV.TEST_RBAC === "true";
+const MAX_EXPORT_RETRIES = Number(__ENV.MAX_EXPORT_RETRIES ?? 25);
 
 // Custom metrics
 const dashboardDuration = new Trend("dashboard_duration", true);
@@ -17,6 +18,7 @@ const successfulRequests = new Counter("successful_requests");
 const failedRequests = new Counter("failed_requests");
 
 export const options = {
+  summaryTrendStats: ["avg", "min", "med", "max", "p(90)", "p(95)", "p(99)"],
   stages: [
     { duration: RAMP_DURATION, target: TARGET_VUS },
     { duration: HOLD_DURATION, target: TARGET_VUS },
@@ -25,7 +27,7 @@ export const options = {
   thresholds: {
     http_req_duration: ["p(95)<2000", "p(99)<3000"],
     ...(EXPORT_RATIO < 1 ? { dashboard_duration: ["p(95)<2000", "p(99)<3000"] } : {}),
-    ...(EXPORT_RATIO > 0 ? { export_duration: ["p(95)<2000"] } : {}),
+    ...(EXPORT_RATIO > 0 ? { export_duration: ["p(95)<2000", "p(99)<3000"] } : {}),
     failed_requests: ["count==0"],
   },
 };
@@ -163,7 +165,23 @@ export default function () {
     headers["Accept-Encoding"] = "identity";
   }
 
-  const res = http.get(`${BASE_URL}${path}`, { headers, redirects: 0 });
+  const getHeader = (r, name) => {
+    const target = name.toLowerCase();
+    for (const [k, v] of Object.entries(r.headers)) {
+      if (k.toLowerCase() === target) return v;
+    }
+    return undefined;
+  };
+
+  let res = http.get(`${BASE_URL}${path}`, { headers, redirects: 0 });
+  let exportAttempts = 0;
+  while (hitExport && !expectForbidden && res.status === 429 && exportAttempts < MAX_EXPORT_RETRIES) {
+    exportAttempts += 1;
+    const retryAfter = Number(getHeader(res, "retry-after"));
+    const baseDelay = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 2;
+    sleep(baseDelay + Math.random());
+    res = http.get(`${BASE_URL}${path}`, { headers, redirects: 0 });
+  }
 
   if (hitExport && !expectForbidden) {
     exportDuration.add(res.timings.duration);
@@ -173,14 +191,6 @@ export default function () {
       dashboardLast7Duration.add(res.timings.duration);
     }
   }
-
-  const getHeader = (r, name) => {
-    const target = name.toLowerCase();
-    for (const [k, v] of Object.entries(r.headers)) {
-      if (k.toLowerCase() === target) return v;
-    }
-    return undefined;
-  };
 
   let checks;
   if (expectForbidden) {

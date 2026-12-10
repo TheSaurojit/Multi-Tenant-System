@@ -727,10 +727,12 @@ async function runTestSuite() {
     assert(getExportPoolMax({ envValue: '3' }) === 3, 'Export pool respects explicit DB_EXPORT_POOL_MAX')
     assert(getExportPoolMax({ envValue: '0' }) === 1, 'Export pool clamps non-positive values to 1')
 
-    // 2. Export concurrency semaphore
-    assert(getExportConcurrencyMax({}) === 20, 'Export concurrency default is 20')
-    assert(getExportConcurrencyMax({ envValue: '4' }) === 4, 'Export concurrency respects explicit env')
-    assert(getExportConcurrencyMax({ envValue: '0' }) === 1, 'Export concurrency clamps non-positive values to 1')
+    // 2. Export concurrency semaphore (derived from / clamped to export pool max)
+    assert(getExportConcurrencyMax({ exportPoolMax: 10 }) === 3, 'Export concurrency defaults to min(3, exportPoolMax)')
+    assert(getExportConcurrencyMax({ exportPoolMax: 2 }) === 2, 'Export concurrency caps default at exportPoolMax when < 3')
+    assert(getExportConcurrencyMax({ envValue: '4', exportPoolMax: 10 }) === 4, 'Export concurrency respects explicit env below pool max')
+    assert(getExportConcurrencyMax({ envValue: '25', exportPoolMax: 10 }) === 10, 'Export concurrency clamps to export pool max')
+    assert(getExportConcurrencyMax({ envValue: '0', exportPoolMax: 10 }) === 1, 'Export concurrency clamps non-positive values to 1')
 
     const sem = createExportSemaphore(2)
     const rel1 = sem.tryAcquire()

@@ -1,3 +1,5 @@
+import { getExportPoolMax } from './db'
+
 /**
  * Shared helpers for CSV export rate limiting and SQL-side RFC 4180 / formula
  * injection escaping used by /api/workspace/export.
@@ -16,10 +18,21 @@ export function getExportRateLimit(options?: {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 20
 }
 
-export function getExportConcurrencyMax(options?: { envValue?: string }): number {
-  const raw = options ? options.envValue : process.env.EXPORT_CONCURRENCY_MAX
-  const parsed = parseInt(raw || '20', 10)
-  return Math.max(1, Number.isFinite(parsed) ? parsed : 20)
+export function getExportConcurrencyMax(options?: {
+  envValue?: string
+  exportPoolMax?: number
+}): number {
+  const poolMax = options?.exportPoolMax ?? getExportPoolMax()
+  const defaultMax = Math.min(3, poolMax)
+  const raw = options && 'envValue' in options ? options.envValue : process.env.EXPORT_CONCURRENCY_MAX
+  if (!raw) {
+    return defaultMax
+  }
+  const parsed = parseInt(raw, 10)
+  if (!Number.isFinite(parsed)) {
+    return defaultMax
+  }
+  return Math.min(poolMax, Math.max(1, parsed))
 }
 
 export function createExportSemaphore(maxConcurrent: number) {
