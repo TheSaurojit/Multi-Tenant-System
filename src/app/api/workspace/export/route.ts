@@ -1,35 +1,66 @@
 import { NextRequest, NextResponse } from 'next/server'
-import type { PoolClient } from 'pg'
 import { to as copyTo } from 'pg-copy-streams'
 import { requireAuthUser } from '@/lib/auth'
 import { pool, exportPool } from '@/lib/db'
 import { assertPermission } from '@/lib/permissions'
-import { checkRateLimit } from '@/lib/rate-limit'
+import { checkRateLimit, peekRateLimit, type CheckRateLimitOptions } from '@/lib/rate-limit'
 import { getPlanLimits } from '@/lib/plans'
 import { ExportCsvFilterSchema } from '@/lib/validations'
 import { resolveDateRange } from '@/lib/analytics-engine'
 import { logAuditEvent } from '@/lib/audit'
 import {
   COPY_SELECT_COLUMNS_SQL,
-  createExportSemaphore,
+  createDurationEwma,
   getExportConcurrencyMax,
+  getExportMaxQueued,
+  getExportQueueTimeoutMs,
   getExportRateLimit,
 } from '@/lib/export-utils'
+import { createExportSlotGate } from '@/lib/export-slots'
+import { EXPORT_ERROR_CODES, estimateCapacityRetryAfterSeconds } from '@/lib/export-retry-policy'
 
-const exportSemaphore = createExportSemaphore(getExportConcurrencyMax())
+// Cluster-wide: EXPORT_CONCURRENCY_MAX exports at once across ALL instances.
+const exportConcurrencyMax = getExportConcurrencyMax()
+const exportQueueTimeoutMs = getExportQueueTimeoutMs()
+const exportSlotGate = createExportSlotGate({
+  pool: exportPool,
+  slots: exportConcurrencyMax,
+  maxLocalWaiters: getExportMaxQueued(),
+})
+// Average time an export holds a slot (acquire → stream end); feeds Retry-After.
+const exportSlotHoldEwma = createDurationEwma(1500)
+
+const EXPORT_RATE_WINDOW_MS = 5 * 60 * 1000
+// Fixed window: Upstash reports the exact moment the quota resets, so the
+// Retry-After / "try again in N min" we show users is accurate. (A sliding
+// window's `reset` is only the end of the current bucket, not when the caller
+// is actually allowed again.)
+const EXPORT_RATE_OPTIONS: CheckRateLimitOptions = { algorithm: 'fixedWindow' }
+
+function rateLimitedResponse(resetInSeconds: number) {
+  return NextResponse.json(
+    {
+      error: 'Too many export requests. Please try again shortly.',
+      code: EXPORT_ERROR_CODES.RATE_LIMITED,
+      retryAfterSeconds: Math.max(1, resetInSeconds),
+    },
+    { status: 429, headers: { 'Retry-After': String(Math.max(1, resetInSeconds)) } }
+  )
+}
 
 export async function GET(req: NextRequest) {
   try {
     const user = await requireAuthUser()
     assertPermission(user.role, 'data:export')
 
+    // Peek only: a request that is later turned away for capacity (and retried
+    // by the client) must not burn the user's quota. The token is consumed
+    // once the export actually gets a slot.
     const maxExports = getExportRateLimit()
-    const exportRate = await checkRateLimit(`export:${user.id}`, maxExports, 5 * 60 * 1000)
-    if (!exportRate.allowed) {
-      return NextResponse.json(
-        { error: 'Too many export requests. Please try again shortly.' },
-        { status: 429 }
-      )
+    const rateKey = `export:${user.id}`
+    const exportRatePeek = await peekRateLimit(rateKey, maxExports, EXPORT_RATE_WINDOW_MS, EXPORT_RATE_OPTIONS)
+    if (!exportRatePeek.allowed) {
+      return rateLimitedResponse(exportRatePeek.resetInSeconds)
     }
 
     const currentMembership = user.memberships.find((m) => m.orgId === user.activeOrgId)
@@ -119,19 +150,67 @@ export async function GET(req: NextRequest) {
     }
 
     if (completedDatasets.length === 0) {
+      const emptyRate = await checkRateLimit(rateKey, maxExports, EXPORT_RATE_WINDOW_MS, EXPORT_RATE_OPTIONS)
+      if (!emptyRate.allowed) {
+        return rateLimitedResponse(emptyRate.resetInSeconds)
+      }
       return new Response(headerRow, { status: 200, headers: responseHeaders })
     }
 
-    const releaseSlot = exportSemaphore.tryAcquire()
-    if (!releaseSlot) {
+    // Cluster-wide slot (Postgres advisory lock), held by `lease.client` inside an
+    // open transaction until the COPY finishes. See src/lib/export-slots.ts.
+    const lease = await exportSlotGate.acquire({
+      timeoutMs: exportQueueTimeoutMs,
+      signal: req.signal,
+    })
+    if (!lease) {
+      const retryAfterSeconds = estimateCapacityRetryAfterSeconds({
+        queued: exportSlotGate.waitingCount,
+        slots: exportConcurrencyMax,
+        avgHoldMs: exportSlotHoldEwma.valueMs,
+      })
       return NextResponse.json(
-        { error: 'Export capacity is currently full. Please retry shortly.' },
-        { status: 429, headers: { 'Retry-After': '2' } }
+        {
+          error: 'Export capacity is currently full. Please retry shortly.',
+          code: EXPORT_ERROR_CODES.CAPACITY_FULL,
+          retryAfterSeconds,
+        },
+        { status: 429, headers: { 'Retry-After': String(retryAfterSeconds) } }
       )
     }
 
+    const slotAcquiredAt = Date.now()
+    const recordHold = () => exportSlotHoldEwma.record(Date.now() - slotAcquiredAt)
+    let released = false
+    // Success → COMMIT (frees the slot) and reuse the connection; failure/cancel →
+    // drop the connection, which ends the transaction and frees the slot server-side.
+    const releaseClient = (destroy = false) => {
+      if (released) return
+      released = true
+      recordHold()
+      if (destroy) {
+        lease.abandon()
+      } else {
+        void lease.finish()
+      }
+    }
+
+    // The export is going to run: consume the quota token now.
+    let exportRate: Awaited<ReturnType<typeof checkRateLimit>>
+    try {
+      exportRate = await checkRateLimit(rateKey, maxExports, EXPORT_RATE_WINDOW_MS, EXPORT_RATE_OPTIONS)
+    } catch (rateErr) {
+      releaseClient(false)
+      throw rateErr
+    }
+    if (!exportRate.allowed) {
+      // Lost a race with a parallel request from the same user since the peek.
+      releaseClient(false)
+      return rateLimitedResponse(exportRate.resetInSeconds)
+    }
+
     // Fire-and-forget inside request context so audit logging runs in parallel
-    // with exportPool.connect() + COPY instead of blocking export TTFB.
+    // with the COPY instead of blocking export TTFB.
     void logAuditEvent({
       organizationId: user.activeOrgId,
       userId: user.id,
@@ -144,22 +223,7 @@ export async function GET(req: NextRequest) {
       },
     })
 
-    let client: PoolClient
-    try {
-      client = await exportPool.connect()
-    } catch (connectErr) {
-      releaseSlot()
-      throw connectErr
-    }
-
-    let released = false
-    const releaseClient = (destroy = false) => {
-      if (!released) {
-        released = true
-        client.release(destroy)
-        releaseSlot()
-      }
-    }
+    const client = lease.client
 
     try {
       const esc = (v: string) => client.escapeLiteral(v)

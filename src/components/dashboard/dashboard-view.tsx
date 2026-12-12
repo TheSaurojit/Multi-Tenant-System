@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import {
   TrendingUp,
@@ -11,7 +11,10 @@ import {
   BookmarkPlus,
   ArrowUpRight,
   Database,
+  AlertCircle,
+  X,
 } from 'lucide-react'
+import { describeExportError, downloadExportCsv } from '@/lib/export-client'
 import dynamic from 'next/dynamic'
 import { Button } from '@/components/ui/button'
 import { Modal } from '@/components/ui/modal'
@@ -135,7 +138,12 @@ export function DashboardView({
   const [reportDesc, setReportDesc] = useState('')
   const [isSaving, setIsSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
-  const [isExporting, setIsExporting] = useState(false)
+  const [exportStatus, setExportStatus] = useState<'idle' | 'exporting' | 'preparing' | 'downloading'>('idle')
+  const [exportError, setExportError] = useState<string | null>(null)
+  const exportAbortRef = useRef<AbortController | null>(null)
+
+  // Stop waiting/retrying (and drop the in-flight download) if the user leaves the page.
+  useEffect(() => () => exportAbortRef.current?.abort(), [])
 
   const updateFilters = (key: string, value: string) => {
     const params = new URLSearchParams(searchParams.toString())
@@ -153,7 +161,12 @@ export function DashboardView({
       return
     }
 
-    setIsExporting(true)
+    exportAbortRef.current?.abort()
+    const abortController = new AbortController()
+    exportAbortRef.current = abortController
+
+    setExportError(null)
+    setExportStatus('exporting')
 
     try {
       const params = new URLSearchParams()
@@ -163,13 +176,20 @@ export function DashboardView({
       if (currentEndDate) params.set('endDate', currentEndDate)
       if (currentCategory && currentCategory !== 'all') params.set('category', currentCategory)
 
-      const response = await fetch(`/api/workspace/export?${params.toString()}`)
-      if (!response.ok) {
-        const errJson = await response.json().catch(() => null)
-        throw new Error(errJson?.error || 'Failed to export CSV')
-      }
+      const exportUrl = `/api/workspace/export?${params.toString()}`
+      const blob = await downloadExportCsv(exportUrl, {
+        signal: abortController.signal,
+        onPhase: (p) => {
+          if (abortController.signal.aborted) return
+          if (p.phase === 'waiting_for_capacity' || p.phase === 'retrying_after_error') {
+            setExportStatus('preparing')
+          } else if (p.phase === 'downloading') {
+            setExportStatus('downloading')
+          }
+        },
+      })
+      if (abortController.signal.aborted) return
 
-      const blob = await response.blob()
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
@@ -179,9 +199,14 @@ export function DashboardView({
       document.body.removeChild(link)
       URL.revokeObjectURL(url)
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'CSV export failed.')
+      if (abortController.signal.aborted) return
+      const message = describeExportError(err)
+      if (message) setExportError(message)
     } finally {
-      setIsExporting(false)
+      if (exportAbortRef.current === abortController) {
+        exportAbortRef.current = null
+        if (!abortController.signal.aborted) setExportStatus('idle')
+      }
     }
   }
 
@@ -356,15 +381,44 @@ export function DashboardView({
             variant="secondary"
             size="sm"
             onClick={handleExportCsv}
-            disabled={isExporting || !canExportCsv}
+            disabled={exportStatus !== 'idle' || !canExportCsv}
             title={!canExportCsv ? 'Upgrade to Pro or Advanced to export CSV' : 'Export filtered data'}
             className="text-xs"
           >
             <Download className="w-3.5 h-3.5" />
-            {isExporting ? 'Exporting...' : 'Export CSV'}
+            <span aria-live="polite">
+              {exportStatus === 'preparing'
+                ? 'Preparing export…'
+                : exportStatus === 'downloading'
+                  ? 'Downloading…'
+                  : exportStatus === 'exporting'
+                    ? 'Exporting…'
+                    : 'Export CSV'}
+            </span>
           </Button>
         </div>
       </div>
+
+      {/* CSV export failure (replaces blocking alert dialogs) */}
+      {exportError && (
+        <div
+          role="alert"
+          className="bg-red-50/80 dark:bg-red-950/30 border border-red-200 dark:border-red-800/60 rounded-xl p-3 px-4 flex items-center justify-between gap-3 text-xs text-red-900 dark:text-red-200 animate-in fade-in duration-200"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+            <span>{exportError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setExportError(null)}
+            aria-label="Dismiss export error"
+            className="p-1 rounded-md text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/40 shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Retention Policy Banner */}
       {retentionInfo && retentionInfo.hiddenCount > 0 && (

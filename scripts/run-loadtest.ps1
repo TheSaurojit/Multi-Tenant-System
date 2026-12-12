@@ -82,8 +82,9 @@ try {
 if (-not $serverActive) {
   Write-Host ""
   Write-Host "⚠️  Server at $BaseUrl is not responding!" -ForegroundColor Yellow
-  Write-Host "   Please ensure your production server is running with raised export rate limit:" -ForegroundColor White
-  Write-Host "   `$env:EXPORT_RATE_LIMIT = '5000'; `$env:DB_POOL_MAX = '20'; npm run build; npm start" -ForegroundColor Cyan
+  Write-Host "   Start the services and a production server with the REAL export quota (20 / 5 min):" -ForegroundColor White
+  Write-Host "   docker compose up -d; npm run build; npm start" -ForegroundColor Cyan
+  Write-Host "   (-ExportOnly stress runs also need: `$env:EXPORT_RATE_LIMIT = '5000' on the server)" -ForegroundColor Gray
   Write-Host ""
   exit 1
 }

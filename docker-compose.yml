@@ -14,7 +14,39 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U saas_user -d saas_analytics"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    container_name: saas_analytics_redis
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Upstash-compatible REST API in front of local Redis, so @upstash/redis and
+  # @upstash/ratelimit run unchanged against UPSTASH_REDIS_REST_URL=http://localhost:8079.
+  # (serverless-redis-http — the local-dev option referenced by Upstash.)
+  upstash-redis-http:
+    image: hiett/serverless-redis-http:latest
+    container_name: saas_analytics_upstash_http
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      SRH_MODE: env
+      SRH_TOKEN: local_upstash_dev_token
+      SRH_CONNECTION_STRING: redis://redis:6379
+    ports:
+      - "127.0.0.1:8079:80"
 
 volumes:
   postgres_data:
-

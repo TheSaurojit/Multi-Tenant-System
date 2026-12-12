@@ -13,20 +13,25 @@ const globalForPrisma = globalThis as unknown as {
 
 const connectionString = process.env.DATABASE_URL 
 
-// Budget connections as: instances × (DB_POOL_MAX + DB_EXPORT_POOL_MAX) < Postgres max_connections.
-// The previous default of 75 risked exhausting Postgres max_connections across
-// instances. 20 is a safe default for one Node process; lower it via
-// DB_POOL_MAX when running multiple instances behind a proxy.
-export function getDbPoolMax(options?: { envValue?: string }): number {
+const isVercel = Boolean(process.env.VERCEL)
+
+// Budget connections as: instances × (DB_POOL_MAX + DB_EXPORT_POOL_MAX) < pooler/Postgres limits.
+// One long-lived Node process: 20 + 10. On Vercel many short-lived instances
+// each hold their own pools, so defaults are small (5 + 3) and DATABASE_URL
+// must point at a transaction-mode pooler (Neon "-pooler" host / Supabase
+// pooler). Locally it points straight at Postgres.
+export function getDbPoolMax(options?: { envValue?: string; onVercel?: boolean }): number {
   const raw = options ? options.envValue : process.env.DB_POOL_MAX
-  const parsed = parseInt(raw || '20', 10)
-  return Math.max(1, Number.isFinite(parsed) ? parsed : 20)
+  const fallback = (options?.onVercel ?? (options ? false : isVercel)) ? 5 : 20
+  const parsed = parseInt(raw || String(fallback), 10)
+  return Math.max(1, Number.isFinite(parsed) ? parsed : fallback)
 }
 
-export function getExportPoolMax(options?: { envValue?: string }): number {
+export function getExportPoolMax(options?: { envValue?: string; onVercel?: boolean }): number {
   const raw = options ? options.envValue : process.env.DB_EXPORT_POOL_MAX
-  const parsed = parseInt(raw || '10', 10)
-  return Math.max(1, Number.isFinite(parsed) ? parsed : 10)
+  const fallback = (options?.onVercel ?? (options ? false : isVercel)) ? 3 : 10
+  const parsed = parseInt(raw || String(fallback), 10)
+  return Math.max(1, Number.isFinite(parsed) ? parsed : fallback)
 }
 
 const poolMax = getDbPoolMax()

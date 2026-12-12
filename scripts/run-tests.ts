@@ -712,43 +712,91 @@ async function runTestSuite() {
   console.log('\n--- Suite 13: CSV Export Streaming, Pool Sizing & Rate Limiting ---')
   {
     const { getDbPoolMax, getExportPoolMax } = await import('../src/lib/db')
-    const {
-      getExportRateLimit,
-      getExportConcurrencyMax,
-      createExportSemaphore,
-    } = await import('../src/lib/export-utils')
+    const { getExportRateLimit, getExportConcurrencyMax } = await import('../src/lib/export-utils')
+    const { createExportSlotGate, EXPORT_SLOT_LOCK_NAMESPACE } = await import('../src/lib/export-slots')
+    const { Pool } = await import('pg')
+    const { to: copyTo } = await import('pg-copy-streams')
 
     // 1. Database pool max sizing via real getDbPoolMax / getExportPoolMax helpers
     assert(getDbPoolMax({}) === 20, 'Connection pool default is 20 when DB_POOL_MAX is unset')
     assert(getDbPoolMax({ envValue: '10' }) === 10, 'Connection pool respects explicit DB_POOL_MAX')
     assert(getDbPoolMax({ envValue: '0' }) === 1, 'Connection pool clamps non-positive values to 1')
+    assert(getDbPoolMax({ onVercel: true }) === 5, 'Connection pool defaults to 5 per instance on Vercel')
 
     assert(getExportPoolMax({}) === 10, 'Export pool default is 10 when DB_EXPORT_POOL_MAX is unset')
     assert(getExportPoolMax({ envValue: '3' }) === 3, 'Export pool respects explicit DB_EXPORT_POOL_MAX')
     assert(getExportPoolMax({ envValue: '0' }) === 1, 'Export pool clamps non-positive values to 1')
+    assert(getExportPoolMax({ onVercel: true }) === 3, 'Export pool defaults to 3 per instance on Vercel')
 
-    // 2. Export concurrency semaphore (derived from / clamped to export pool max)
-    assert(getExportConcurrencyMax({ exportPoolMax: 10 }) === 3, 'Export concurrency defaults to min(3, exportPoolMax)')
-    assert(getExportConcurrencyMax({ exportPoolMax: 2 }) === 2, 'Export concurrency caps default at exportPoolMax when < 3')
-    assert(getExportConcurrencyMax({ envValue: '4', exportPoolMax: 10 }) === 4, 'Export concurrency respects explicit env below pool max')
-    assert(getExportConcurrencyMax({ envValue: '25', exportPoolMax: 10 }) === 10, 'Export concurrency clamps to export pool max')
-    assert(getExportConcurrencyMax({ envValue: '0', exportPoolMax: 10 }) === 1, 'Export concurrency clamps non-positive values to 1')
+    // 2. Cluster-wide export concurrency (not tied to per-instance pool size)
+    assert(getExportConcurrencyMax({ envValue: undefined }) === 8, 'Export concurrency defaults to 8 across all instances')
+    assert(getExportConcurrencyMax({ envValue: '12' }) === 12, 'Export concurrency respects explicit EXPORT_CONCURRENCY_MAX')
+    assert(getExportConcurrencyMax({ envValue: '500' }) === 100, 'Export concurrency clamps to 100')
+    assert(getExportConcurrencyMax({ envValue: '0' }) === 1, 'Export concurrency clamps non-positive values to 1')
 
-    const sem = createExportSemaphore(2)
-    const rel1 = sem.tryAcquire()
-    const rel2 = sem.tryAcquire()
-    const rel3 = sem.tryAcquire()
-    assert(rel1 !== null && rel2 !== null, 'Semaphore acquires up to maxConcurrent slots')
-    assert(rel3 === null, 'Semaphore rejects acquisition when full')
-    assert(sem.activeCount === 2, 'Semaphore tracks activeCount accurately')
-    rel1!()
-    rel1!() // idempotent release
-    assert(sem.activeCount === 1, 'Semaphore release is idempotent and decrements once')
-    const rel4 = sem.tryAcquire()
-    assert(rel4 !== null, 'Semaphore allows new acquisition after release')
-    rel2!()
-    rel4!()
-    assert(sem.activeCount === 0, 'Semaphore returns to 0 active after all releases')
+    // Shared export slots via Postgres advisory locks, through the pooled DATABASE_URL.
+    // Two separate pools stand in for two Vercel instances.
+    const instanceA = new Pool({ connectionString: process.env.DATABASE_URL, max: 4 })
+    const instanceB = new Pool({ connectionString: process.env.DATABASE_URL, max: 4 })
+    const gateA = createExportSlotGate({ pool: instanceA, slots: 2, maxLocalWaiters: 1, pollIntervalMs: 50 })
+    const gateB = createExportSlotGate({ pool: instanceB, slots: 2, maxLocalWaiters: 1, pollIntervalMs: 50 })
+    const heldAdvisorySlots = async () => {
+      const r = await instanceA.query(
+        `SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND classid = $1 AND objsubid = 2`,
+        [EXPORT_SLOT_LOCK_NAMESPACE]
+      )
+      return r.rows[0].n as number
+    }
+    try {
+      const leaseA = await gateA.acquire({ timeoutMs: 1000 })
+      const leaseB = await gateB.acquire({ timeoutMs: 1000 })
+      assert(leaseA !== null && leaseB !== null && leaseA.slot !== leaseB.slot, 'Two instances take two different shared slots')
+      assert((await heldAdvisorySlots()) === 2, 'Each held slot is one Postgres advisory lock')
+
+      const t0 = Date.now()
+      const blocked = await gateA.acquire({ timeoutMs: 300 })
+      assert(blocked === null && Date.now() - t0 >= 250, 'Third export (any instance) waits, then gives up when all shared slots stay busy')
+
+      const ac = new AbortController()
+      const abortedWait = gateB.acquire({ timeoutMs: 5000, signal: ac.signal })
+      await new Promise((r) => setTimeout(r, 80))
+      assert(gateB.waitingCount === 1, 'Waiting export is counted on its instance')
+      const overflow = await gateB.acquire({ timeoutMs: 5000 })
+      assert(overflow === null, 'Instance rejects immediately once its local wait queue is full')
+      const abortStarted = Date.now()
+      ac.abort()
+      assert((await abortedWait) === null && Date.now() - abortStarted < 500, 'Aborted request stops waiting promptly')
+      assert(gateB.waitingCount === 0, 'Wait counter returns to 0 after abort')
+
+      // Slot holder can stream a COPY inside its transaction (works through the transaction pooler).
+      let copiedBytes = 0
+      await new Promise<void>((resolve, reject) => {
+        const s = leaseA!.client.query(copyTo('COPY (SELECT 1 AS a, 2 AS b) TO STDOUT WITH (FORMAT csv)'))
+        s.on('data', (d: Buffer) => (copiedBytes += d.length))
+        s.on('end', () => resolve())
+        s.on('error', reject)
+      })
+      assert(copiedBytes > 0, 'COPY streams on the slot-holding connection inside the transaction')
+
+      const waiter = gateB.acquire({ timeoutMs: 3000 })
+      await new Promise((r) => setTimeout(r, 100))
+      await leaseA!.finish()
+      await leaseA!.finish() // idempotent
+      const handedOver = await waiter
+      assert(handedOver !== null, 'Slot freed by COMMIT on one instance is picked up by a waiter on another')
+
+      leaseB!.abandon()
+      leaseB!.abandon() // idempotent
+      const afterAbandon = await gateA.acquire({ timeoutMs: 2000 })
+      assert(afterAbandon !== null, 'Dropped connection (stream error / cancel) frees its slot automatically')
+
+      await handedOver!.finish()
+      await afterAbandon!.finish()
+      assert((await heldAdvisorySlots()) === 0, 'No advisory locks remain after all exports finish')
+    } finally {
+      await instanceA.end()
+      await instanceB.end()
+    }
 
     // 3. Export rate limit via real getExportRateLimit helper used by export route
     assert(
@@ -840,6 +888,251 @@ async function runTestSuite() {
     assert(invalidRes1 === null, 'Invalid token returns null')
     const invalidRes2 = await verifySessionToken('another.garbage.token')
     assert(invalidRes2 === null, 'Second invalid token returns null without error')
+  }
+
+  // -------------------------------------------------------------------------
+  // 15. CSV EXPORT RETRY CONTRACT (server queueing + browser download client)
+  // -------------------------------------------------------------------------
+  console.log('\n--- Suite 15: CSV Export Retry Contract ---')
+  {
+    const {
+      EXPORT_ERROR_CODES,
+      EXPORT_MAX_CAPACITY_RETRIES,
+      EXPORT_CAPACITY_RETRY_AFTER_MAX_SEC,
+      estimateCapacityRetryAfterSeconds,
+    } = await import('../src/lib/export-retry-policy')
+    const { getExportQueueTimeoutMs, getExportMaxQueued, createDurationEwma } = await import('../src/lib/export-utils')
+    const { peekRateLimit } = await import('../src/lib/rate-limit')
+    const { downloadExportCsv, describeExportError, ExportDownloadError } = await import('../src/lib/export-client')
+
+    // 1. Server queue configuration
+    assert(getExportQueueTimeoutMs({ envValue: undefined }) === 8000, 'Export queue timeout defaults to 8000 ms')
+    assert(getExportQueueTimeoutMs({ envValue: '3000' }) === 3000, 'Export queue timeout respects EXPORT_QUEUE_TIMEOUT_MS')
+    assert(getExportQueueTimeoutMs({ envValue: '999999' }) === 30000, 'Export queue timeout is capped at 30 s')
+    assert(getExportQueueTimeoutMs({ envValue: '-5' }) === 8000, 'Export queue timeout ignores non-positive values')
+    assert(getExportMaxQueued({ envValue: undefined }) === 40, 'Export max queued defaults to 40')
+    assert(getExportMaxQueued({ envValue: '12' }) === 12, 'Export max queued respects EXPORT_MAX_QUEUED')
+
+    // 2. Retry-After estimation
+    assert(
+      estimateCapacityRetryAfterSeconds({ queued: 0, slots: 6, avgHoldMs: 1500 }) === 1,
+      'Retry-After is at least 1 s when the queue is short'
+    )
+    assert(
+      estimateCapacityRetryAfterSeconds({ queued: 11, slots: 6, avgHoldMs: 3000 }) === 6,
+      'Retry-After scales with queue depth / slots × average hold time'
+    )
+    assert(
+      estimateCapacityRetryAfterSeconds({ queued: 1000, slots: 1, avgHoldMs: 60000 }) === EXPORT_CAPACITY_RETRY_AFTER_MAX_SEC,
+      'Retry-After is capped so clients treat it as capacity, not quota'
+    )
+    const ewma = createDurationEwma(1000, 0.5)
+    ewma.record(3000)
+    assert(ewma.valueMs === 2000, 'Slot hold-time EWMA moves toward new samples')
+    ewma.record(Number.NaN)
+    assert(ewma.valueMs === 2000, 'Slot hold-time EWMA ignores invalid samples')
+
+    // 3. peekRateLimit never consumes quota (in-memory store)
+    const peekId = `export:peek-test-${Date.now()}`
+    const firstPeek = await peekRateLimit(peekId, 2, 10000)
+    await peekRateLimit(peekId, 2, 10000)
+    await peekRateLimit(peekId, 2, 10000)
+    assert(firstPeek.allowed && firstPeek.remaining === 2, 'peekRateLimit reports full quota for a new identifier')
+    await checkRateLimit(peekId, 2, 10000)
+    const afterOne = await peekRateLimit(peekId, 2, 10000)
+    assert(afterOne.allowed && afterOne.remaining === 1, 'Repeated peeks do not consume quota; only checkRateLimit does')
+    await checkRateLimit(peekId, 2, 10000)
+    const exhaustedPeek = await peekRateLimit(peekId, 2, 10000)
+    assert(!exhaustedPeek.allowed && exhaustedPeek.resetInSeconds > 0, 'peekRateLimit reports exhausted quota with reset time')
+    await resetRateLimit(peekId)
+
+    // peekRateLimit via Upstash uses getRemaining and fails open on errors
+    _setRedisClientForTesting({} as any)
+    _setUpstashLimiterForTesting('3:10000', {
+      getRemaining: async () => ({ remaining: 0, reset: Date.now() + 5000, limit: 3 }),
+    } as any)
+    const upstashPeek = await peekRateLimit('export:upstash-peek', 3, 10000)
+    assert(!upstashPeek.allowed && upstashPeek.resetInSeconds > 0, 'peekRateLimit reads remaining quota from Upstash')
+    const originalWarn = console.warn
+    console.warn = () => {}
+    _setUpstashLimiterForTesting('3:10000', {
+      getRemaining: async () => {
+        throw new Error('Upstash down')
+      },
+    } as any)
+    const failOpenPeek = await peekRateLimit('export:upstash-peek', 3, 10000)
+    console.warn = originalWarn
+    assert(failOpenPeek.allowed, 'peekRateLimit fails open on Upstash error (checkRateLimit still enforces)')
+
+    // Export quota uses a separate fixed-window limiter (accurate reset for Retry-After)
+    const fixedReset = Date.now() + 120_000
+    _setUpstashLimiterForTesting('fixed:3:10000', {
+      getRemaining: async () => ({ remaining: 0, reset: fixedReset, limit: 3 }),
+      limit: async () => ({ success: false, remaining: 0, reset: fixedReset, limit: 3, pending: Promise.resolve() }),
+    } as any)
+    const fixedPeek = await peekRateLimit('export:fixed', 3, 10000, { algorithm: 'fixedWindow' })
+    const fixedCheck = await checkRateLimit('export:fixed', 3, 10000, { algorithm: 'fixedWindow' })
+    assert(
+      !fixedPeek.allowed && fixedPeek.resetInSeconds >= 119 && !fixedCheck.allowed && fixedCheck.resetInSeconds >= 119,
+      'fixedWindow algorithm uses its own limiter and reports the exact reset time'
+    )
+    _setRedisClientForTesting(null)
+    _clearUpstashLimitersForTesting()
+
+    // 4. Browser download client
+    const csvBody = 'Date,Category\r\n2026-11-01,Cloud\n'
+    const okResponse = () =>
+      new Response(csvBody, { status: 200, headers: { 'Content-Type': 'text/csv; charset=utf-8' } })
+    const capacity429 = (retryAfter = 2) =>
+      new Response(JSON.stringify({ error: 'busy', code: EXPORT_ERROR_CODES.CAPACITY_FULL, retryAfterSeconds: retryAfter }), {
+        status: 429,
+        headers: { 'Retry-After': String(retryAfter), 'Content-Type': 'application/json' },
+      })
+    const scripted = (responses: Array<() => Response | Promise<Response>>) => {
+      let i = 0
+      const fetchImpl = (async () => {
+        const next = responses[Math.min(i, responses.length - 1)]
+        i += 1
+        return next()
+      }) as unknown as typeof fetch
+      return { fetchImpl, calls: () => i }
+    }
+    const recordSleeps = () => {
+      const waits: number[] = []
+      return { waits, sleep: async (ms: number) => void waits.push(ms) }
+    }
+
+    {
+      const { fetchImpl, calls } = scripted([() => capacity429(2), () => capacity429(3), okResponse])
+      const { waits, sleep } = recordSleeps()
+      const phases: string[] = []
+      const blob = await downloadExportCsv('/x', { fetchImpl, sleep, random: () => 0, onPhase: (p) => phases.push(p.phase) })
+      assert((await blob.text()) === csvBody, 'Client returns the CSV after capacity 429s clear')
+      assert(calls() === 3, 'Client retried each capacity 429')
+      assert(waits[0] === 2000 && waits[1] === 3000, 'Client waits exactly Retry-After (+ jitter) between capacity retries')
+      assert(phases.includes('waiting_for_capacity') && phases.includes('downloading'), 'Client reports waiting and downloading phases')
+    }
+
+    {
+      const { fetchImpl } = scripted([() => capacity429(1)])
+      const { waits, sleep } = recordSleeps()
+      let err: unknown
+      try {
+        await downloadExportCsv('/x', { fetchImpl, sleep, random: () => 0 })
+      } catch (e) {
+        err = e
+      }
+      assert(err instanceof ExportDownloadError && err.kind === 'capacity', 'Client gives up with a capacity error after the retry budget')
+      assert(waits.length === EXPORT_MAX_CAPACITY_RETRIES, `Client retries capacity exactly ${EXPORT_MAX_CAPACITY_RETRIES} times`)
+    }
+
+    {
+      const { fetchImpl, calls } = scripted([
+        () =>
+          new Response(JSON.stringify({ error: 'Too many', code: EXPORT_ERROR_CODES.RATE_LIMITED, retryAfterSeconds: 240 }), {
+            status: 429,
+            headers: { 'Retry-After': '240' },
+          }),
+      ])
+      const { waits, sleep } = recordSleeps()
+      let err: unknown
+      try {
+        await downloadExportCsv('/x', { fetchImpl, sleep })
+      } catch (e) {
+        err = e
+      }
+      assert(err instanceof ExportDownloadError && err.kind === 'rate_limited', 'Per-user quota 429 is not retried')
+      assert(calls() === 1 && waits.length === 0, 'Quota 429 stops immediately without sleeping')
+      assert((describeExportError(err) || '').includes('4 min'), 'Quota message tells the user when to try again')
+    }
+
+    {
+      const { fetchImpl } = scripted([() => new Response('{}', { status: 429, headers: { 'Retry-After': '300' } })])
+      let err: unknown
+      try {
+        await downloadExportCsv('/x', { fetchImpl, sleep: async () => {} })
+      } catch (e) {
+        err = e
+      }
+      assert(err instanceof ExportDownloadError && err.kind === 'rate_limited', 'Legacy 429 without code and long Retry-After is treated as quota')
+    }
+
+    {
+      const { fetchImpl, calls } = scripted([
+        () => new Response(JSON.stringify({ error: 'boom' }), { status: 500 }),
+        okResponse,
+      ])
+      const blob = await downloadExportCsv('/x', { fetchImpl, sleep: async () => {}, random: () => 0 })
+      assert(calls() === 2 && (await blob.text()) === csvBody, 'Client retries a 5xx once and succeeds')
+    }
+
+    {
+      const { fetchImpl } = scripted([() => new Response(JSON.stringify({ error: 'boom' }), { status: 503 })])
+      let err: unknown
+      try {
+        await downloadExportCsv('/x', { fetchImpl, sleep: async () => {} })
+      } catch (e) {
+        err = e
+      }
+      assert(err instanceof ExportDownloadError && err.kind === 'server', 'Client reports a server error after the transient retry')
+    }
+
+    {
+      const brokenStream = () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('Date,Category\r\n2026-11-01,Cl'))
+              controller.error(new Error('connection reset'))
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'text/csv' } }
+        )
+      const { fetchImpl, calls } = scripted([brokenStream, okResponse])
+      const blob = await downloadExportCsv('/x', { fetchImpl, sleep: async () => {} })
+      assert(calls() === 2 && (await blob.text()) === csvBody, 'Download cut off mid-stream is detected and retried')
+
+      const { fetchImpl: alwaysBroken } = scripted([brokenStream])
+      let err: unknown
+      try {
+        await downloadExportCsv('/x', { fetchImpl: alwaysBroken, sleep: async () => {} })
+      } catch (e) {
+        err = e
+      }
+      assert(err instanceof ExportDownloadError && err.kind === 'incomplete', 'Repeatedly cut-off download is reported as incomplete')
+    }
+
+    {
+      const truncated = () => new Response('Date,Category\r\n2026-11-01,Cl', { status: 200 })
+      const { fetchImpl } = scripted([truncated])
+      let err: unknown
+      try {
+        await downloadExportCsv('/x', { fetchImpl, sleep: async () => {} })
+      } catch (e) {
+        err = e
+      }
+      assert(err instanceof ExportDownloadError && err.kind === 'incomplete', 'CSV body not ending in a newline is treated as incomplete')
+    }
+
+    {
+      const ac = new AbortController()
+      const { fetchImpl } = scripted([() => capacity429(5)])
+      let err: unknown
+      try {
+        await downloadExportCsv('/x', {
+          fetchImpl,
+          signal: ac.signal,
+          sleep: async (_ms, signal) => {
+            ac.abort()
+            if (signal?.aborted) throw new ExportDownloadError('aborted', 'Export cancelled.')
+          },
+        })
+      } catch (e) {
+        err = e
+      }
+      assert(err instanceof ExportDownloadError && err.kind === 'aborted', 'Leaving the page aborts a waiting export')
+      assert(describeExportError(err) === null, 'Aborted export shows no error message')
+    }
   }
 
   // -------------------------------------------------------------------------

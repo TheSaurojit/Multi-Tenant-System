@@ -150,7 +150,10 @@ Open `.env` and review your environment variables:
 # 1. Database Connection (REQUIRED)
 # Default points to local Docker PostgreSQL on port 5432
 # -----------------------------------------------------------------------------
+# App runtime. On Vercel, use the POOLED url (Neon "-pooler" host / Supabase transaction pooler).
 DATABASE_URL="postgresql://saas_user:saas_password@localhost:5432/saas_analytics?schema=public"
+# Prisma CLI (migrate / studio). Use the DIRECT, non-pooled url. Falls back to DATABASE_URL if unset.
+DIRECT_URL="postgresql://saas_user:saas_password@localhost:5432/saas_analytics?schema=public"
 
 # -----------------------------------------------------------------------------
 # 2. App & Authentication Secrets (REQUIRED)
@@ -180,6 +183,24 @@ RESEND_FROM_EMAIL="SaaS Analytics <onboarding@resend.dev>"
 # -----------------------------------------------------------------------------
 TRUSTED_IP_HEADER="x-forwarded-for"   # e.g. "x-forwarded-for", "cf-connecting-ip", "x-real-ip"
 FORCE_HTTPS="false"                  # Set to "true" behind TLS-terminating reverse proxies
+
+# -----------------------------------------------------------------------------
+# 6. Distributed Rate Limiting (OPTIONAL locally, RECOMMENDED on Vercel)
+# If unset, limits are kept in memory and counted separately by each instance
+# Values below are for the local Docker stand-in started by `npm run db:up`
+# -----------------------------------------------------------------------------
+UPSTASH_REDIS_REST_URL="http://localhost:8079"
+UPSTASH_REDIS_REST_TOKEN="local_upstash_dev_token"
+
+# -----------------------------------------------------------------------------
+# 7. CSV Export Limits & Connection Pools (OPTIONAL, defaults shown)
+# -----------------------------------------------------------------------------
+EXPORT_RATE_LIMIT="20"               # Exports per user per 5 minutes
+EXPORT_CONCURRENCY_MAX="8"           # Exports running at once across ALL instances (1-100)
+EXPORT_QUEUE_TIMEOUT_MS="8000"       # Max wait for a free export slot before a 429 (max 30000)
+EXPORT_MAX_QUEUED="40"               # Exports allowed to wait at once, per instance
+DB_POOL_MAX="20"                     # App connections per instance (default 5 on Vercel)
+DB_EXPORT_POOL_MAX="10"              # Export connections per instance (default 3 on Vercel)
 ```
 
 > [!IMPORTANT]
@@ -188,11 +209,11 @@ FORCE_HTTPS="false"                  # Set to "true" behind TLS-terminating reve
 > Set `FORCE_HTTPS="true"` if your reverse proxy terminates TLS while the upstream Node service runs on plain HTTP, ensuring HSTS and CSP `upgrade-insecure-requests` are applied.  
 > `next.config.ts` sets `compress: false` so multi-MB CSV export streams don't saturate Node's event loop; enable gzip/brotli compression at your reverse proxy or CDN.
 
-### 3. Start PostgreSQL Database
-Choose  local Docker  database:
+### 3. Start Local Services (PostgreSQL & Redis)
+Start the local Docker services:
 
 * **Local Docker**  
-  If Docker Desktop is running, start the local PostgreSQL 16 container:
+  If Docker Desktop is running, start PostgreSQL 16, Redis, and the Upstash-compatible HTTP proxy used for rate limiting:
   ```bash
   npm run db:up
   ```
@@ -351,7 +372,11 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 │   │   ├── csv-parser.ts         # PapaParse engine & schema validation
 │   │   ├── db.ts                 # Prisma Client & pg pools (pool + exportPool)
 │   │   ├── email.ts              # Resend transactional email delivery & dev console fallback
-│   │   ├── export-utils.ts       # CSV export rate limit, concurrency semaphore & SQL formula escaping
+│   │   ├── export-client.ts      # Browser CSV download with retry handling
+│   │   ├── export-retry-policy.json # Retry settings shared by server, browser & k6
+│   │   ├── export-retry-policy.ts # Typed access to the retry policy & Retry-After estimate
+│   │   ├── export-slots.ts       # Cluster-wide export slots (Postgres advisory locks)
+│   │   ├── export-utils.ts       # CSV export limits/settings & SQL formula escaping
 │   │   ├── feature-limits.ts     # Plan quota gatekeeping logic
 │   │   ├── permissions.ts        # RBAC role-to-permission mapping
 │   │   ├── plans.ts              # Plan configurations & pricing metadata
@@ -379,8 +404,8 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 | `npm run test:e2e` | Runs Playwright headless E2E & browser performance tests (`e2e/csv-export.spec.ts`) |
 | `npm run test:e2e:headed` | Runs Playwright E2E tests in a visible Chromium window for visual debugging |
 | `npm run postinstall` | Generates Prisma Client (`prisma generate`) automatically upon `npm install` |
-| `npm run db:up` | Starts the local PostgreSQL container via Docker Compose |
-| `npm run db:down` | Stops the local PostgreSQL container |
+| `npm run db:up` | Starts the local PostgreSQL, Redis and Upstash-compatible proxy containers via Docker Compose |
+| `npm run db:down` | Stops the local Docker Compose containers |
 | `npm run db:migrate` | Runs Prisma development migrations (`prisma migrate dev`) |
 | `npm run db:deploy` | Applies production migrations non-interactively (`prisma migrate deploy`) |
 | `npm run db:seed` | Resets and seeds the database with standard demo users, orgs, and datasets |
@@ -407,21 +432,49 @@ $env:LOADTEST_USERS = "50"; $env:LOADTEST_COMPANIES = "5"; $env:LOADTEST_ROWS_PE
 ```
 
 ### 2. Start the Production Server
-Build and start Next.js with a raised export rate limit so 50 concurrent VUs are not throttled by the per-user export quota (20 requests / 5 minutes). Connection pools default to `DB_POOL_MAX=20` and `DB_EXPORT_POOL_MAX=10` (with `EXPORT_CONCURRENCY_MAX` defaulting to `min(3, DB_EXPORT_POOL_MAX)`):
+Start the local services (Postgres, Redis + Upstash-compatible proxy) and a production build with the **real** per-user export quota (20 exports / 5 minutes), so the test sees what users see:
 
 ```powershell
+docker compose up -d
 npm run build
-$env:EXPORT_RATE_LIMIT = "5000"   # load-test only; never lower this in production
 npm start
 ```
 
+Do **not** raise `EXPORT_RATE_LIMIT` for the mixed test: a quota error is a real user-facing failure and the test must count it. Only the export-only stress benchmark (`loadtest:export`) needs `$env:EXPORT_RATE_LIMIT = "5000"` on the server, because it deliberately exports on every action.
+
 ### 3. Run k6 Load Tests & Playwright Verification
 - **Mixed Load (90% dashboard / 10% CSV export):** `npm run loadtest:run`
-- **CSV Export Benchmark (`EXPORT_RATIO=1`):** `npm run loadtest:export`
+- **CSV Export Stress Benchmark (`EXPORT_RATIO=1`, server needs raised quota):** `npm run loadtest:export`
 - **PowerShell Runner (auto-seeds if tokens are missing/expired):** `.\scripts\run-loadtest.ps1 -Quick -ExportOnly`
 - **Playwright Browser E2E & Download Timing:** `npm run test:e2e` (or `npm run test:e2e:headed` for headed mode)
 
-In `scripts/k6-load-test.js`, export-capable roles (`OWNER`, `ADMIN`, `MEMBER`) stream CSV exports and record `export_duration`, while `VIEWER` VUs hit `/dashboard` (or verify `403 Forbidden` when `-e TEST_RBAC=true` is passed). The scenario randomizes preset ranges (`last7`, `last30`, `last90`, `ytd`, `all`), custom date ranges, and categories.
+In `scripts/k6-load-test.js`, export-capable roles (`OWNER`, `ADMIN`, `MEMBER`) stream CSV exports, while `VIEWER` VUs hit `/dashboard` (or verify `403 Forbidden` when `-e TEST_RBAC=true` is passed). The scenario randomizes preset ranges (`last7`, `last30`, `last90`, `ytd`, `all`), custom date ranges, and categories.
+
+**Exports behave exactly like the browser.** k6 reads the same retry rules as the dashboard (`src/lib/export-retry-policy.json`): it waits out capacity `429`s (`EXPORT_CAPACITY_FULL`) using `Retry-After`, up to the same retry limit; it treats a quota `429` (`EXPORT_RATE_LIMITED`) as a failure; it retries a 5xx, network error or cut-off download once; and it only counts a CSV as delivered if it is complete (ends with a newline).
+
+| Metric | Meaning |
+|---|---|
+| `export_duration` | Click → complete file for successful exports, **including** every wait and retry (target p95 < 2 s, p99 < 3 s) |
+| `export_failures{reason}` | Exports a real user would see fail: `rate_limited`, `capacity_gave_up`, `server`, `network`, `incomplete`, … (target 0) |
+| `export_capacity_retries` / `export_transient_retries` | How often exports had to wait or retry |
+| `dashboard_duration` | Dashboard page response time |
+
+VUs pause `THINK_TIME_MIN`–`THINK_TIME_MAX` seconds (default 2–5 s) between actions, like real users. Lowering it makes each VU export faster than any real user can within the quota.
+
+To mimic Vercel's many instances locally, start several servers (e.g. `npx next start -p 3001`) and pass `-e BASE_URLS=http://localhost:3000,http://localhost:3001,http://localhost:3002`; each VU sticks to one instance, while export slots and quotas stay shared through Postgres and Redis.
+
+### 4. Load-Test a Vercel Preview Deployment
+Testing against localhost hides real network latency (slow downloads hold export slots longer). Run the same test against a Vercel preview that uses your production-like Neon/Supabase and Upstash:
+
+1. Point your local `.env` `DATABASE_URL` at that preview's database and run `npm run loadtest:seed`, so the tokens belong to users in that database (sign tokens with the preview's `JWT_SECRET`).
+2. If the preview has Deployment Protection, create a *Protection Bypass for Automation* secret in the Vercel project settings.
+3. Run:
+   ```powershell
+   $env:BASE_URL = "https://<your-preview>.vercel.app"
+   $env:VERCEL_PROTECTION_BYPASS = "<bypass secret>"   # only if protected
+   npm run loadtest:run
+   ```
+Vercel's firewall may challenge or rate-limit heavy automated traffic from one IP; if requests start failing with 403/429 that are not from the app (no `code` in the body), check the project's Firewall settings before reading the results.
 
 ---
 
@@ -440,14 +493,16 @@ In `scripts/k6-load-test.js`, export-capable roles (`OWNER`, `ADMIN`, `MEMBER`) 
   # Linux (systemd)
   sudo systemctl stop postgresql
   ```
-  **Or** change the host port in `docker-compose.yml` to `"5433:5432"`, and update `DATABASE_URL` in `.env` to port `5433`:
+  **Or** change the host port in `docker-compose.yml` to `"127.0.0.1:5433:5432"`, and update both URLs in `.env` to port `5433`:
   ```env
   DATABASE_URL="postgresql://saas_user:saas_password@localhost:5433/saas_analytics?schema=public"
+  DIRECT_URL="postgresql://saas_user:saas_password@localhost:5433/saas_analytics?schema=public"
   ```
 
 ### 2. Can I run the project without Docker?
 * **Yes, absolutely!** You do not need Docker installed. You can use any free hosted PostgreSQL provider like [Neon](https://neon.tech/) or [Supabase](https://supabase.com/).
-* Create a free database, paste the connection string into `DATABASE_URL` in your `.env`, and run:
+* Create a free database, then set both connection strings in your `.env`: the **pooled** one as `DATABASE_URL` (used by the app) and the **direct, non-pooled** one as `DIRECT_URL` (used by Prisma migrations, which can fail through a transaction pooler).
+* Without Docker there is no local Redis: leave `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` empty to use in-memory rate limiting, or use a hosted Upstash database. Then run:
   ```bash
   npm run db:deploy
   npm run db:seed

@@ -1,5 +1,3 @@
-import { getExportPoolMax } from './db'
-
 /**
  * Shared helpers for CSV export rate limiting and SQL-side RFC 4180 / formula
  * injection escaping used by /api/workspace/export.
@@ -18,41 +16,54 @@ export function getExportRateLimit(options?: {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 20
 }
 
-export function getExportConcurrencyMax(options?: {
-  envValue?: string
-  exportPoolMax?: number
-}): number {
-  const poolMax = options?.exportPoolMax ?? getExportPoolMax()
-  const defaultMax = Math.min(3, poolMax)
+/**
+ * Maximum CSV exports running at once ACROSS ALL INSTANCES (Postgres advisory-lock
+ * slots, see export-slots.ts). Size it from what the database can stream
+ * concurrently, not from per-instance pools. Default 8, clamped to 1..100.
+ */
+export function getExportConcurrencyMax(options?: { envValue?: string }): number {
   const raw = options && 'envValue' in options ? options.envValue : process.env.EXPORT_CONCURRENCY_MAX
-  if (!raw) {
-    return defaultMax
-  }
-  const parsed = parseInt(raw, 10)
+  const parsed = parseInt(raw || '', 10)
   if (!Number.isFinite(parsed)) {
-    return defaultMax
+    return 8
   }
-  return Math.min(poolMax, Math.max(1, parsed))
+  return Math.min(100, Math.max(1, parsed))
 }
 
-export function createExportSemaphore(maxConcurrent: number) {
-  let active = 0
+function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
+  const parsed = parseInt(raw || '', 10)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+}
+
+/**
+ * How long an export request waits in the slot queue before being turned away
+ * with 429. Waiting in line is cheaper for the user than being rejected and
+ * retrying (no lost place, no Retry-After sleep), so this is generous.
+ */
+export function getExportQueueTimeoutMs(options?: { envValue?: string }): number {
+  const raw = options && 'envValue' in options ? options.envValue : process.env.EXPORT_QUEUE_TIMEOUT_MS
+  return Math.min(30_000, parsePositiveIntEnv(raw, 8000))
+}
+
+/** Maximum export requests waiting for a slot PER INSTANCE before new ones are rejected immediately. */
+export function getExportMaxQueued(options?: { envValue?: string }): number {
+  const raw = options && 'envValue' in options ? options.envValue : process.env.EXPORT_MAX_QUEUED
+  return parsePositiveIntEnv(raw, 40)
+}
+
+/**
+ * Exponentially weighted moving average of how long exports hold a slot, used
+ * to compute an honest Retry-After for capacity 429s.
+ */
+export function createDurationEwma(initialMs: number, alpha = 0.2) {
+  let value = initialMs
   return {
-    tryAcquire(): (() => void) | null {
-      if (active >= maxConcurrent) {
-        return null
-      }
-      active += 1
-      let released = false
-      return () => {
-        if (!released) {
-          released = true
-          active = Math.max(0, active - 1)
-        }
-      }
+    record(durationMs: number) {
+      if (!Number.isFinite(durationMs) || durationMs < 0) return
+      value = alpha * durationMs + (1 - alpha) * value
     },
-    get activeCount() {
-      return active
+    get valueMs() {
+      return value
     },
   }
 }

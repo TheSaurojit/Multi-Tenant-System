@@ -8,12 +8,30 @@ const HOLD_DURATION = __ENV.DURATION || "2m";
 const COOLDOWN_DURATION = __ENV.COOLDOWN_DURATION || "10s";
 const EXPORT_RATIO = Number(__ENV.EXPORT_RATIO ?? 0.1);
 const TEST_RBAC = __ENV.TEST_RBAC === "true";
-const MAX_EXPORT_RETRIES = Number(__ENV.MAX_EXPORT_RETRIES ?? 25);
+
+// Think time between a VU's actions, in seconds. Real users pause between
+// clicks; without it each VU fires far more exports than the per-user quota
+// (20 / 5 min) allows and the test measures a load no real user can create.
+const THINK_TIME_MIN = Number(__ENV.THINK_TIME_MIN ?? 2);
+const THINK_TIME_MAX = Number(__ENV.THINK_TIME_MAX ?? 5);
+
+// Same retry contract as the browser (src/lib/export-client.ts): one shared file.
+const EXPORT_POLICY = JSON.parse(open("../src/lib/export-retry-policy.json"));
+
+// Vercel Deployment Protection: "Protection Bypass for Automation" secret, when
+// load-testing a protected preview deployment.
+const VERCEL_PROTECTION_BYPASS = __ENV.VERCEL_PROTECTION_BYPASS || "";
 
 // Custom metrics
 const dashboardDuration = new Trend("dashboard_duration", true);
 const dashboardLast7Duration = new Trend("dashboard_last7_duration", true);
+// Time from click to complete file for successful exports, including every
+// capacity wait and retry: what the user actually experiences.
 const exportDuration = new Trend("export_duration", true);
+const exportCapacityRetries = new Counter("export_capacity_retries");
+const exportTransientRetries = new Counter("export_transient_retries");
+// Exports a real user would see fail (tagged with reason).
+const exportFailures = new Counter("export_failures");
 const successfulRequests = new Counter("successful_requests");
 const failedRequests = new Counter("failed_requests");
 
@@ -24,15 +42,26 @@ export const options = {
     { duration: HOLD_DURATION, target: TARGET_VUS },
     { duration: COOLDOWN_DURATION, target: 0 },
   ],
+  // No blanket http_req_duration threshold: a single export request may now
+  // wait server-side for a slot, so per-request time is not what the user
+  // feels. dashboard_duration and export_duration are the user-facing numbers.
   thresholds: {
-    http_req_duration: ["p(95)<2000", "p(99)<3000"],
     ...(EXPORT_RATIO < 1 ? { dashboard_duration: ["p(95)<2000", "p(99)<3000"] } : {}),
-    ...(EXPORT_RATIO > 0 ? { export_duration: ["p(95)<2000", "p(99)<3000"] } : {}),
+    ...(EXPORT_RATIO > 0
+      ? { export_duration: ["p(95)<2000", "p(99)<3000"], export_failures: ["count==0"] }
+      : {}),
     failed_requests: ["count==0"],
   },
 };
 
-const BASE_URL = __ENV.BASE_URL || "http://localhost:3000";
+// BASE_URLS (comma-separated) spreads VUs over several app instances, the way
+// Vercel spreads users over function instances; each VU sticks to one instance.
+// Export slots and quotas are shared cluster-wide (Postgres + Upstash), so this
+// is the realistic local stand-in for production. BASE_URL is the single-URL form.
+const BASE_URLS = (__ENV.BASE_URLS || __ENV.BASE_URL || "http://localhost:3000")
+  .split(",")
+  .map((u) => u.trim())
+  .filter(Boolean);
 
 const PRESET_RANGES = ["last7", "last30", "last90", "ytd", "all"];
 const BENCHMARK_CATEGORIES = [
@@ -117,6 +146,7 @@ if (
 
 export default function () {
   const vu = VUS_LIST[(__VU - 1) % VUS_LIST.length];
+  const BASE_URL = BASE_URLS[(__VU - 1) % BASE_URLS.length];
   const cookieHeaders = [`saas_auth_token=${vu.token}`];
   if (vu.orgId) {
     cookieHeaders.push(`saas_active_org=${vu.orgId}`);
@@ -164,60 +194,153 @@ export default function () {
   if (useIdentityEncoding) {
     headers["Accept-Encoding"] = "identity";
   }
-
-  const getHeader = (r, name) => {
-    const target = name.toLowerCase();
-    for (const [k, v] of Object.entries(r.headers)) {
-      if (k.toLowerCase() === target) return v;
-    }
-    return undefined;
-  };
-
-  let res = http.get(`${BASE_URL}${path}`, { headers, redirects: 0 });
-  let exportAttempts = 0;
-  while (hitExport && !expectForbidden && res.status === 429 && exportAttempts < MAX_EXPORT_RETRIES) {
-    exportAttempts += 1;
-    const retryAfter = Number(getHeader(res, "retry-after"));
-    const baseDelay = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 2;
-    sleep(baseDelay + Math.random());
-    res = http.get(`${BASE_URL}${path}`, { headers, redirects: 0 });
+  if (VERCEL_PROTECTION_BYPASS) {
+    headers["x-vercel-protection-bypass"] = VERCEL_PROTECTION_BYPASS;
   }
 
+  let ok;
   if (hitExport && !expectForbidden) {
-    exportDuration.add(res.timings.duration);
-  } else if (!hitExport) {
-    dashboardDuration.add(res.timings.duration);
-    if (isLast7 || path.includes("range=last7")) {
-      dashboardLast7Duration.add(res.timings.duration);
-    }
-  }
-
-  let checks;
-  if (expectForbidden) {
-    checks = {
-      "viewer export blocked (403)": (r) => r.status === 403,
-    };
+    ok = runExportLikeBrowser(`${BASE_URL}${path}`, headers, useIdentityEncoding);
   } else {
-    checks = {
-      "status is 200": (r) => r.status === 200,
-      "not redirected": (r) => r.status !== 307 && r.status !== 302,
-    };
-    if (hitExport) {
-      checks["CSV content type"] = (r) => getHeader(r, "content-type")?.includes("text/csv");
-      checks["CSV body received"] = (r) => typeof r.body === "string" && r.body.startsWith("Date,");
-      checks["not double-gzipped"] = (r) =>
-        useIdentityEncoding
-          ? !getHeader(r, "content-encoding") && typeof r.body === "string" && r.body.startsWith("Date,")
-          : typeof r.body === "string" && r.body.startsWith("Date,");
+    const res = http.get(`${BASE_URL}${path}`, { headers, redirects: 0 });
+    if (!hitExport) {
+      dashboardDuration.add(res.timings.duration);
+      if (isLast7 || path.includes("range=last7")) {
+        dashboardLast7Duration.add(res.timings.duration);
+      }
     }
+    const checks = expectForbidden
+      ? { "viewer export blocked (403)": (r) => r.status === 403 }
+      : {
+          "status is 200": (r) => r.status === 200,
+          "not redirected": (r) => r.status !== 307 && r.status !== 302,
+        };
+    ok = check(res, checks);
   }
 
-  const ok = check(res, checks);
   if (ok) {
     successfulRequests.add(1);
   } else {
     failedRequests.add(1);
   }
 
-  sleep(0.05);
+  sleep(THINK_TIME_MIN + Math.random() * Math.max(0, THINK_TIME_MAX - THINK_TIME_MIN));
 }
+
+function getHeader(r, name) {
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(r.headers)) {
+    if (k.toLowerCase() === target) return v;
+  }
+  return undefined;
+}
+
+function parseJsonBody(res) {
+  try {
+    return res.json();
+  } catch {
+    return null;
+  }
+}
+
+function retryAfterSeconds(res, body) {
+  const header = Number(getHeader(res, "retry-after"));
+  if (Number.isFinite(header) && header > 0) return header;
+  const fromBody = Number(body && body.retryAfterSeconds);
+  if (Number.isFinite(fromBody) && fromBody > 0) return fromBody;
+  return undefined;
+}
+
+/**
+ * Mirrors downloadExportCsv() in src/lib/export-client.ts:
+ * - 429 EXPORT_CAPACITY_FULL → wait Retry-After + jitter, retry up to maxCapacityRetries
+ * - 429 EXPORT_RATE_LIMITED  → fail (the user sees "export limit reached")
+ * - 5xx / network error / cut-off body → retry maxTransientRetries, then fail
+ * A download only counts as complete if it is a CSV ending with a newline.
+ * Returns true when the user would have received a complete file.
+ */
+function runExportLikeBrowser(url, headers, useIdentityEncoding) {
+  const start = Date.now();
+  const jitterSec = () => (Math.random() * EXPORT_POLICY.retryJitterMs) / 1000;
+  let capacityRetries = 0;
+  let transientRetries = 0;
+  let failure = null;
+  let res;
+
+  const retryTransient = (reason) => {
+    if (transientRetries >= EXPORT_POLICY.maxTransientRetries) {
+      failure = reason;
+      return false;
+    }
+    transientRetries += 1;
+    exportTransientRetries.add(1, { reason });
+    sleep(EXPORT_POLICY.transientRetryBaseMs / 1000 + jitterSec());
+    return true;
+  };
+
+  for (;;) {
+    res = http.get(url, { headers, redirects: 0, tags: { kind: "export" } });
+
+    if (res.status === 429) {
+      const body = parseJsonBody(res);
+      const wait = retryAfterSeconds(res, body);
+      const code = body && body.code;
+      const isRateLimited =
+        code === EXPORT_POLICY.errorCodes.rateLimited ||
+        (!code && (wait || 0) > EXPORT_POLICY.capacityRetryAfterMaxSec);
+      if (isRateLimited) {
+        failure = "rate_limited";
+        break;
+      }
+      if (capacityRetries >= EXPORT_POLICY.maxCapacityRetries) {
+        failure = "capacity_gave_up";
+        break;
+      }
+      capacityRetries += 1;
+      exportCapacityRetries.add(1);
+      sleep((wait || 1) + jitterSec());
+      continue;
+    }
+
+    if (res.status === 0 || res.status >= 500) {
+      if (retryTransient(res.status === 0 ? "network" : "server")) continue;
+      break;
+    }
+
+    if (res.status !== 200) {
+      failure = `http_${res.status}`;
+      break;
+    }
+
+    const contentType = getHeader(res, "content-type") || "";
+    const contentEncoding = getHeader(res, "content-encoding");
+    const complete =
+      res.error_code === 0 &&
+      typeof res.body === "string" &&
+      res.body.startsWith("Date,") &&
+      res.body.endsWith("\n");
+    if (!complete) {
+      if (retryTransient("incomplete")) continue;
+      break;
+    }
+    if (!contentType.includes("text/csv")) {
+      failure = "wrong_content_type";
+      break;
+    }
+    if (useIdentityEncoding && contentEncoding) {
+      failure = "unexpected_content_encoding";
+      break;
+    }
+    break;
+  }
+
+  if (failure) {
+    exportFailures.add(1, { reason: failure });
+    check(res, { [`export completed (failed: ${failure})`]: () => false });
+    return false;
+  }
+  exportDuration.add(Date.now() - start);
+  check(res, { "export completed": () => true });
+  return true;
+}
+

@@ -1,0 +1,12 @@
+{
+  "errorCodes": {
+    "capacityFull": "EXPORT_CAPACITY_FULL",
+    "rateLimited": "EXPORT_RATE_LIMITED"
+  },
+  "maxCapacityRetries": 10,
+  "maxTransientRetries": 1,
+  "transientRetryBaseMs": 1000,
+  "capacityRetryAfterMinSec": 1,
+  "capacityRetryAfterMaxSec": 10,
+  "retryJitterMs": 1000
+}
