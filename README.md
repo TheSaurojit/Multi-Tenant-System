@@ -109,17 +109,17 @@ It enables companies (Organizations) and their teams to upload business CSV data
 | **Authentication** | Jose (Stateless JWTs), Bcrypt.js (Password Hashing), HTTP-Only Cookies |
 | **Payments & Billing** | Stripe Node SDK (Checkout Sessions, Customer Portal, Webhook HMAC Verification) |
 | **File Processing** | PapaParse (Client & Server CSV Ingestion) |
-| **Containerization** | Docker & Docker Compose (Local PostgreSQL) |
+| **Containerization** | Docker & Docker Compose (Local PostgreSQL & Redis) |
 
 ---
 
 ## 📦 Prerequisites
 
 Before running the project locally, ensure you have:
-- **Node.js** (v18.18+ or v20+ recommended)
+- **Node.js** (v20.19+, v22.12+, or v24+)
 - **npm** or **pnpm**
-- **Docker Desktop** (optional, for local PostgreSQL container) OR a hosted PostgreSQL database (e.g. Neon, Supabase, AWS RDS).
-- **Stripe Account** (optional for test-mode payments; the app has a built-in simulation fallback if no keys are provided).
+- **Docker Desktop** (recommended: runs PostgreSQL and Redis locally with no extra configuration) OR a hosted PostgreSQL database (e.g. Neon, Supabase, AWS RDS).
+- **Stripe Account** (optional; everything except paid plan checkout and the billing portal works without keys).
 
 ---
 
@@ -127,8 +127,8 @@ Before running the project locally, ensure you have:
 
 ### 1. Clone & Install Dependencies
 ```bash
-git clone <repository-url>
-cd "Multi Tenant System"
+git clone https://github.com/TheSaurojit/Multi-Tenant-System.git
+cd Multi-Tenant-System
 npm install
 ```
 *(Prisma Client is automatically generated via `postinstall` upon `npm install`).*
@@ -144,7 +144,9 @@ cp .env.example .env
 copy .env.example .env
 ```
 
-Open `.env` and review your environment variables:
+**For local testing with Docker, no edits are needed**: the copied values work as they are. Your `.env` is private and gitignored, so never commit or share it.
+
+For reference, these are the available variables:
 ```env
 # -----------------------------------------------------------------------------
 # 1. Database Connection (REQUIRED)
@@ -163,7 +165,7 @@ JWT_SECRET="your-strong-random-secret-key-min-32-chars"
 
 # -----------------------------------------------------------------------------
 # 3. Stripe Configuration (OPTIONAL for local dev)
-# If omitted or left as placeholder, checkout runs in simulated test mode
+# If left as the .env.example placeholders, the app runs but paid checkout shows "not configured"
 # -----------------------------------------------------------------------------
 STRIPE_SECRET_KEY="sk_test_..."
 NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY="pk_test_..."
@@ -188,6 +190,7 @@ FORCE_HTTPS="false"                  # Set to "true" behind TLS-terminating reve
 # 6. Distributed Rate Limiting (OPTIONAL locally, RECOMMENDED on Vercel)
 # If unset, limits are kept in memory and counted separately by each instance
 # Values below are for the local Docker stand-in started by `npm run db:up`
+# Leave both empty if you use neither: login is blocked if the configured Redis is unreachable
 # -----------------------------------------------------------------------------
 UPSTASH_REDIS_REST_URL="http://localhost:8079"
 UPSTASH_REDIS_REST_TOKEN="local_upstash_dev_token"
@@ -199,8 +202,9 @@ EXPORT_RATE_LIMIT="20"               # Exports per user per 5 minutes
 EXPORT_CONCURRENCY_MAX="8"           # Exports running at once across ALL instances (1-100)
 EXPORT_QUEUE_TIMEOUT_MS="8000"       # Max wait for a free export slot before a 429 (max 30000)
 EXPORT_MAX_QUEUED="40"               # Exports allowed to wait at once, per instance
-DB_POOL_MAX="20"                     # App connections per instance (default 5 on Vercel)
-DB_EXPORT_POOL_MAX="10"              # Export connections per instance (default 3 on Vercel)
+# Leave the pool sizes unset unless tuning: defaults drop to 5 / 3 automatically on Vercel
+# DB_POOL_MAX="20"                   # App connections per instance
+# DB_EXPORT_POOL_MAX="10"            # Export connections per instance
 ```
 
 > [!IMPORTANT]
@@ -238,7 +242,7 @@ npm run db:seed
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) in your browser.
+Open [http://localhost:3000](http://localhost:3000) in your browser and sign in with one of the seeded demo accounts, e.g. `owner@acme.com` (password and other accounts: see [Default Demo Credentials](#-default-demo-credentials)).
 
 ---
 
@@ -386,7 +390,7 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 │   │   └── validations.ts        # Zod schemas for auth, filters, datasets & reports
 │   └── proxy.ts                  # Edge security middleware & route protection
 ├── .env.example                  # Environment variable reference template
-├── docker-compose.yml            # Local PostgreSQL Docker configuration
+├── docker-compose.yml            # Local PostgreSQL & Redis Docker configuration
 └── package.json                  # Dependencies and execution scripts
 ```
 
@@ -416,6 +420,12 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 | `npm run loadtest:quick` | Runs a 15-second k6 smoke test |
 
 ## k6 Performance Test & Playwright E2E
+
+Optional. These need two extra tools: [k6](https://grafana.com/docs/k6/latest/set-up/install-k6/) for the load tests, and a Playwright browser for the E2E tests:
+
+```bash
+npx playwright install chromium
+```
 
 ### 1. Seed 50 Multi-Company Users & 1M Rows per Company
 Run the unified seed script (`scripts/seed-loadtest.ts`, which replaces the legacy single-org `create-loadtest-users.ts` and `seed-1m-loadtest.ts` scripts):
@@ -510,7 +520,8 @@ Vercel's firewall may challenge or rate-limit heavy automated traffic from one I
   ```
 
 ### 3. How do I test without Stripe keys?
-* The application includes a **simulated development mode**. If you leave the Stripe environment variables empty or with their default placeholders, the application functions normally, and plan switching operates seamlessly in simulation mode without calling Stripe.
+* Leave the placeholder values from `.env.example`. Everything except payments works: the seeded **Acme Analytics Inc.** organization is already on the Pro plan and **Beta Launch Labs** is on Free, so you can test both plans.
+* Upgrading to a paid plan or opening the Stripe customer portal needs real Stripe **test-mode** keys; without them the app shows a "Stripe billing is not configured" message.
 
 ### 4. How do I test emails (verification & password reset) without a Resend key?
 * If `RESEND_API_KEY` is not provided, the platform automatically enables **Development Fallback Mode**. When an email is sent (such as email verification, welcome email, or password reset), the email content and clickable action link are printed directly to your development terminal console.
