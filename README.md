@@ -237,6 +237,11 @@ Populate the database with sample organizations, multiple child workspaces, team
 npm run db:seed
 ```
 
+The demo rows are dated so that the newest is today. They age: after about a month the dashboard's default "Last 30 Days" view is empty again. To bring an existing database (such as a live demo) up to date without wiping it, point `DATABASE_URL` at it and run:
+```bash
+npm run demo:refresh
+```
+
 ### 6. Start the Development Server
 ```bash
 npm run dev
@@ -414,6 +419,7 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 | `npm run lint` | Runs ESLint to check code quality |
 | `npm test` | Runs the automated unit/integration test suite (CSV parsing, RBAC, rate limiting, plan quotas, analytics cache identity, and more) |
 | `npm run test:redis` | Proves rate limits are shared across processes through the local Redis emulator (needs `npm run db:up`) |
+| `npm run test:quota` | Proves a running production server allows exactly 20 exports per user and refuses the 21st (needs `loadtest:seed` and a server without a raised `EXPORT_RATE_LIMIT`) |
 | `npm run test:e2e` | Runs Playwright headless E2E & browser performance tests (`e2e/csv-export.spec.ts`) |
 | `npm run test:e2e:headed` | Runs Playwright E2E tests in a visible Chromium window for visual debugging |
 | `npm run postinstall` | Generates Prisma Client (`prisma generate`) automatically upon `npm install` |
@@ -422,6 +428,7 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 | `npm run db:migrate` | Runs Prisma development migrations (`prisma migrate dev`) |
 | `npm run db:deploy` | Applies production migrations non-interactively (`prisma migrate deploy`) |
 | `npm run db:seed` | Resets and seeds the database with standard demo users, orgs, and datasets |
+| `npm run demo:refresh` | Moves the seeded demo datasets forward so their newest row is today. Deletes nothing, so it is safe on a live demo |
 | `npm run db:studio` | Launches Prisma Studio GUI on `http://localhost:5555` to view/edit database records |
 | `npm run loadtest:seed` | Provisions 50 demo users across 5 companies with `OWNER`/`ADMIN`/`MEMBER`/`VIEWER` roles and seeds 1M rows per company |
 | `npm run loadtest:run` | Runs k6 50-VU mixed load test with realistic 2–5 s think time (90% dashboard / 10% CSV export) |
@@ -488,7 +495,7 @@ VUs pause `THINK_TIME_MIN`–`THINK_TIME_MAX` seconds (default 2–5 s) between 
 
 Set `MIN_RPS` and `DASHBOARD_P95_MS` (default 2000) to fail the run below a request rate or above a dashboard p95, e.g. `k6 run -e THINK_TIME_MIN=0.05 -e THINK_TIME_MAX=0.05 -e MIN_RPS=40 -e DASHBOARD_P95_MS=1500 scripts/k6-load-test.js`.
 
-**Load tests in CI.** The `perf` job runs `test:redis`, a short realistic run and a stress run on 5 × 200k rows, and fails if the server ever fell back to in-memory rate limiting. The stress run only reports at first, because GitHub runners are slower and noisier than a PC. After 5–10 runs, take the numbers from the job summaries and set two repository variables (Settings → Secrets and variables → Actions → Variables); a slow stress run then fails the job:
+**Load tests in CI.** The `perf` job runs `test:redis`, then a short realistic run and `test:quota` against a server with the real export quota, then restarts the server with `EXPORT_RATE_LIMIT=5000` for a stress run, all on 5 × 200k rows. It fails if the server ever fell back to in-memory rate limiting. The stress run only reports at first, because GitHub runners are slower and noisier than a PC. After 5–10 runs, take the numbers from the job summaries and set two repository variables (Settings → Secrets and variables → Actions → Variables); a slow stress run then fails the job:
 - `PERF_MIN_RPS`: about 70% of the median `http_reqs` rate
 - `PERF_DASHBOARD_P95_MS`: about 1.5 × the median `dashboard_duration` p(95)
 

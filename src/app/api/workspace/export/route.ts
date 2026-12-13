@@ -149,11 +149,28 @@ export async function GET(req: NextRequest) {
       'X-Content-Type-Options': 'nosniff',
     }
 
+    // Every delivered export must have an audit record, so this is awaited before
+    // any CSV is sent and throws if the write fails: no record, no export.
+    const recordExportAudit = () =>
+      logAuditEvent({
+        organizationId: user.activeOrgId,
+        userId: user.id,
+        action: 'SETTINGS_UPDATED',
+        entityType: 'Workspace',
+        entityId: user.activeWorkspaceId,
+        details: {
+          event: 'CSV_EXPORT',
+          filters: rawParams,
+        },
+        throwOnError: true,
+      })
+
     if (completedDatasets.length === 0) {
       const emptyRate = await checkRateLimit(rateKey, maxExports, EXPORT_RATE_WINDOW_MS, EXPORT_RATE_OPTIONS)
       if (!emptyRate.allowed) {
         return rateLimitedResponse(emptyRate.resetInSeconds)
       }
+      await recordExportAudit()
       return new Response(headerRow, { status: 200, headers: responseHeaders })
     }
 
@@ -208,20 +225,6 @@ export async function GET(req: NextRequest) {
       releaseClient(false)
       return rateLimitedResponse(exportRate.resetInSeconds)
     }
-
-    // Fire-and-forget inside request context so audit logging runs in parallel
-    // with the COPY instead of blocking export TTFB.
-    void logAuditEvent({
-      organizationId: user.activeOrgId,
-      userId: user.id,
-      action: 'SETTINGS_UPDATED',
-      entityType: 'Workspace',
-      entityId: user.activeWorkspaceId,
-      details: {
-        event: 'CSV_EXPORT',
-        filters: rawParams,
-      },
-    })
 
     const client = lease.client
 
@@ -326,6 +329,10 @@ export async function GET(req: NextRequest) {
           releaseClient(true)
         },
       })
+
+      // Runs while Postgres works on the COPY, so it adds little or no delay. If it
+      // fails, the catch below drops the connection and nothing has been sent.
+      await recordExportAudit()
 
       return new Response(stream, {
         status: 200,

@@ -833,6 +833,103 @@ async function runTestSuite() {
       auditThrew = true
     }
     assert(auditThrew, 'logAuditEvent with throwOnError: true re-throws on DB failure')
+
+    // 5. The export route never delivers a CSV without an audit record
+    const nextHeaders = await import('next/headers')
+    const { NextRequest } = await import('next/server')
+    const { prisma, exportPool } = await import('../src/lib/db')
+    const { createSessionToken } = await import('../src/lib/auth')
+    const { GET: exportRoute } = await import('../src/app/api/workspace/export/route')
+
+    const tag = `audit-test-${Date.now()}`
+    const testUser = await prisma.user.create({
+      data: { email: `${tag}@example.com`, name: tag, passwordHash: 'x', emailVerified: new Date() },
+    })
+    const testOrg = await prisma.organization.create({
+      data: {
+        name: tag,
+        slug: tag,
+        plan: 'PRO',
+        memberships: { create: { userId: testUser.id, role: 'OWNER' } },
+        workspaces: { create: { name: tag, slug: 'main' } },
+      },
+      include: { workspaces: true },
+    })
+    const sessionToken = await createSessionToken({
+      userId: testUser.id,
+      email: testUser.email,
+      sessionVersion: testUser.sessionVersion,
+    })
+    const nextHeadersModule = ((nextHeaders as { default?: unknown }).default ?? nextHeaders) as {
+      cookies: unknown
+    }
+    const originalCookies = nextHeadersModule.cookies
+    nextHeadersModule.cookies = async () => ({
+      get: (name: string) => (name === 'saas_auth_token' ? { value: sessionToken } : undefined),
+    })
+    const runExport = () => exportRoute(new NextRequest('http://localhost/api/workspace/export?range=last30'))
+    const auditCount = () => prisma.auditLog.count({ where: { organizationId: testOrg.id } })
+    const realAuditLog = prisma.auditLog
+    const breakAudit = (broken: boolean) =>
+      Object.defineProperty(prisma, 'auditLog', {
+        configurable: true,
+        value: broken ? { create: async () => { throw new Error('simulated audit outage') } } : realAuditLog,
+      })
+
+    try {
+      breakAudit(true)
+      assert((await runExport()).status === 500, 'Empty export is refused when its audit record cannot be written')
+      breakAudit(false)
+      const emptyExport = await runExport()
+      assert(
+        emptyExport.status === 200 && (await auditCount()) === 1,
+        'Empty export writes its audit record before responding'
+      )
+
+      const scope = { organizationId: testOrg.id, workspaceId: testOrg.workspaces[0].id }
+      await prisma.dataset.create({
+        data: {
+          ...scope,
+          name: tag,
+          fileSize: 1,
+          rowCount: 1,
+          status: 'COMPLETED',
+          uploadedById: testUser.id,
+          dataPoints: { create: { ...scope, date: new Date(Date.now() - 86_400_000), category: 'Audited' } },
+        },
+      })
+
+      breakAudit(true)
+      const refused = await runExport()
+      assert(
+        refused.status === 500 && !(await refused.text()).includes('Audited'),
+        'Export is refused, without any data, when its audit record cannot be written'
+      )
+      // Postgres frees the slot when it notices the dropped connection, so give it a moment.
+      let heldSlots = 1
+      for (let i = 0; i < 40 && heldSlots > 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        heldSlots = await prisma.$queryRaw<unknown[]>`
+          SELECT 1 FROM pg_locks
+          WHERE locktype = 'advisory' AND classid::bigint = ${EXPORT_SLOT_LOCK_NAMESPACE}
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`.then((r) => r.length)
+      }
+      assert(heldSlots === 0, 'Refused export frees its slot')
+      breakAudit(false)
+      const delivered = await runExport()
+      // Counted before the body is read: the record must not depend on the download finishing.
+      const recorded = await auditCount()
+      assert(
+        delivered.status === 200 && recorded === 2 && (await delivered.text()).includes('Audited'),
+        'Delivered export has its audit record before the CSV is sent'
+      )
+    } finally {
+      breakAudit(false)
+      nextHeadersModule.cookies = originalCookies
+      await prisma.organization.delete({ where: { id: testOrg.id } })
+      await prisma.user.delete({ where: { id: testUser.id } })
+      await exportPool.end()
+    }
   }
 
   // -------------------------------------------------------------------------

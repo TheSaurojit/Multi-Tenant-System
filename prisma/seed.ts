@@ -1,5 +1,6 @@
 import bcrypt from 'bcryptjs'
 import { prisma } from '../src/lib/db'
+import { refreshDemoData } from '../scripts/refresh-demo-data'
 
 async function main() {
   // Never seed demo accounts (known password "password123") into production
@@ -260,6 +261,9 @@ async function main() {
       })
     }
   }
+
+  // The dates above are fixed; move them so the newest row is today.
+  await refreshDemoData()
 
   // 8. Create Saved Reports inside specific Workspaces
   await prisma.savedReport.create({

@@ -80,8 +80,6 @@ jobs:
       TRUSTED_IP_HEADER: "x-forwarded-for"
       UPSTASH_REDIS_REST_URL: "http://localhost:8079"
       UPSTASH_REDIS_REST_TOKEN: "local_upstash_dev_token"
-      # The stress run exports far faster than a real user's quota allows.
-      EXPORT_RATE_LIMIT: 5000
       LOADTEST_ROWS_PER_COMPANY: 200000
 
     steps:
@@ -114,14 +112,33 @@ jobs:
           npm run loadtest:seed
           docker compose exec -T postgres psql -U saas_user -d saas_analytics -c 'VACUUM (ANALYZE) "DataPoint", "DailyRollup"'
 
-      - name: Build & start production server
+      # Real export quota (EXPORT_RATE_LIMIT unset = 20 per user per 5 minutes), so
+      # the realistic run counts a quota error as the user-facing failure it is.
+      # Started without npm, so that server.pid is the server itself.
+      - name: Build & start production server (real export quota)
         run: |
           npm run build
-          npm start > server.log 2>&1 &
+          node_modules/.bin/next start >> server.log 2>&1 &
+          echo $! > server.pid
           curl --silent --fail --output /dev/null --retry 60 --retry-delay 1 --retry-all-errors http://localhost:3000/login
 
       - name: Load test (realistic think time)
         run: npm run loadtest:quick
+
+      - name: Test the real export quota (20 allowed, 21st refused)
+        run: npm run test:quota
+
+      # The stress run exports far faster than a real user's quota allows. The old
+      # server must be gone first, or it would keep answering with the real quota.
+      - name: Restart server with raised export quota
+        env:
+          EXPORT_RATE_LIMIT: 5000
+        run: |
+          kill "$(cat server.pid)"
+          timeout 30 bash -c 'while curl --silent --output /dev/null http://localhost:3000/login; do sleep 1; done'
+          node_modules/.bin/next start >> server.log 2>&1 &
+          echo $! > server.pid
+          curl --silent --fail --output /dev/null --retry 60 --retry-delay 1 --retry-all-errors http://localhost:3000/login
 
       # Regression gate. Reports only until the repository variable PERF_MIN_RPS
       # is set (Settings > Secrets and variables > Actions > Variables); from then
