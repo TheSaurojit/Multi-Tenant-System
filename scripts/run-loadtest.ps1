@@ -10,7 +10,10 @@
   Runs a 15-second verification smoke test (50 VUs) instead of the full 2m30s scenario.
 
 .PARAMETER ExportOnly
-  Sets EXPORT_RATIO=1 so export-capable VUs benchmark CSV export exclusively.
+  Sets EXPORT_RATIO=1 so export-capable VUs benchmark CSV export exclusively, with almost no think time.
+
+.PARAMETER Stress
+  Mixed load with almost no think time (0.05s instead of 2-5s), to find throughput regressions.
 
 .PARAMETER VUs
   The number of concurrent virtual users (defaults to 50).
@@ -20,12 +23,14 @@
 
 .EXAMPLE
   .\scripts\run-loadtest.ps1 -Quick -ExportOnly
+  .\scripts\run-loadtest.ps1 -Stress
   .\scripts\run-loadtest.ps1
 #>
 
 param(
   [switch]$Quick,
   [switch]$ExportOnly,
+  [switch]$Stress,
   [int]$VUs = 50,
   [string]$BaseUrl = "http://localhost:3000"
 )
@@ -84,7 +89,7 @@ if (-not $serverActive) {
   Write-Host "⚠️  Server at $BaseUrl is not responding!" -ForegroundColor Yellow
   Write-Host "   Start the services and a production server with the REAL export quota (20 / 5 min):" -ForegroundColor White
   Write-Host "   docker compose up -d; npm run build; npm start" -ForegroundColor Cyan
-  Write-Host "   (-ExportOnly stress runs also need: `$env:EXPORT_RATE_LIMIT = '5000' on the server)" -ForegroundColor Gray
+  Write-Host "   (-Stress and -ExportOnly runs also need: `$env:EXPORT_RATE_LIMIT = '5000' on the server)" -ForegroundColor Gray
   Write-Host ""
   exit 1
 }
@@ -100,6 +105,16 @@ if ($ExportOnly) {
 } else {
   $env:EXPORT_RATIO = "0.1"
   Write-Host "📊 Mode: Mixed Dashboard (90%) + CSV Export (10%)" -ForegroundColor Cyan
+}
+
+if ($Stress -or $ExportOnly) {
+  $env:THINK_TIME_MIN = "0.05"
+  $env:THINK_TIME_MAX = "0.05"
+  Write-Host "🔥 Think time: 0.05s (server needs EXPORT_RATE_LIMIT=5000)" -ForegroundColor Cyan
+} else {
+  $env:THINK_TIME_MIN = "2"
+  $env:THINK_TIME_MAX = "5"
+  Write-Host "🧍 Think time: 2-5s (realistic users)" -ForegroundColor Cyan
 }
 
 if ($Quick) {

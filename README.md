@@ -343,6 +343,14 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 ## 📁 Project Directory Structure
 
 ```text
+├── .github/workflows/ci.yml      # CI: typecheck, lint, tests, build, then Redis & load tests
+├── e2e/                          # Playwright browser tests
+├── scripts/
+│   ├── k6-load-test.js           # k6 load test (realistic, stress & export-only modes)
+│   ├── run-loadtest.ps1          # PowerShell wrapper around the k6 test
+│   ├── seed-loadtest.ts          # Load-test users, sessions & rows
+│   ├── run-tests.ts              # Unit/integration test suite (npm test)
+│   └── test-rate-limit-redis.ts  # Shared rate-limit test against real Redis
 ├── public/
 │   └── samples/                  # Pre-configured sample CSV datasets (sales & marketing)
 ├── prisma/
@@ -384,13 +392,13 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 │   │   ├── feature-limits.ts     # Plan quota gatekeeping logic
 │   │   ├── permissions.ts        # RBAC role-to-permission mapping
 │   │   ├── plans.ts              # Plan configurations & pricing metadata
-│   │   ├── rate-limit.ts         # Sliding-window rate limiting protection
+│   │   ├── rate-limit.ts         # Distributed rate limiting (Upstash Redis, in-memory fallback)
 │   │   ├── request-ip.ts         # Trusted proxy client IP extraction
 │   │   ├── stripe.ts             # Stripe SDK, checkout & portal session generators
 │   │   └── validations.ts        # Zod schemas for auth, filters, datasets & reports
 │   └── proxy.ts                  # Edge security middleware & route protection
 ├── .env.example                  # Environment variable reference template
-├── docker-compose.yml            # Local PostgreSQL & Redis Docker configuration
+├── docker-compose.yml            # Local PostgreSQL, Redis & Upstash emulator
 └── package.json                  # Dependencies and execution scripts
 ```
 
@@ -405,6 +413,7 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 | `npm run start` | Runs the compiled production build |
 | `npm run lint` | Runs ESLint to check code quality |
 | `npm test` | Runs the automated unit/integration test suite (CSV parsing, RBAC, rate limiting, plan quotas, analytics cache identity, and more) |
+| `npm run test:redis` | Proves rate limits are shared across processes through the local Redis emulator (needs `npm run db:up`) |
 | `npm run test:e2e` | Runs Playwright headless E2E & browser performance tests (`e2e/csv-export.spec.ts`) |
 | `npm run test:e2e:headed` | Runs Playwright E2E tests in a visible Chromium window for visual debugging |
 | `npm run postinstall` | Generates Prisma Client (`prisma generate`) automatically upon `npm install` |
@@ -415,8 +424,9 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 | `npm run db:seed` | Resets and seeds the database with standard demo users, orgs, and datasets |
 | `npm run db:studio` | Launches Prisma Studio GUI on `http://localhost:5555` to view/edit database records |
 | `npm run loadtest:seed` | Provisions 50 demo users across 5 companies with `OWNER`/`ADMIN`/`MEMBER`/`VIEWER` roles and seeds 1M rows per company |
-| `npm run loadtest:run` | Runs k6 50-VU mixed load test (90% dashboard / 10% CSV export) |
-| `npm run loadtest:export` | Runs k6 50-VU CSV export benchmark (`EXPORT_RATIO=1`) |
+| `npm run loadtest:run` | Runs k6 50-VU mixed load test with realistic 2–5 s think time (90% dashboard / 10% CSV export) |
+| `npm run loadtest:stress` | Same mix with almost no think time, to catch throughput regressions (server needs `EXPORT_RATE_LIMIT=5000`) |
+| `npm run loadtest:export` | Runs k6 50-VU CSV export benchmark with almost no think time (`EXPORT_RATIO=1`, server needs `EXPORT_RATE_LIMIT=5000`) |
 | `npm run loadtest:quick` | Runs a 15-second k6 smoke test |
 
 ## k6 Performance Test & Playwright E2E
@@ -441,6 +451,8 @@ You can customize the scale with environment variables:
 $env:LOADTEST_USERS = "50"; $env:LOADTEST_COMPANIES = "5"; $env:LOADTEST_ROWS_PER_COMPANY = "1000000"; npm run loadtest:seed
 ```
 
+Logging out as a demo user, or resetting its password, invalidates its saved session. k6 checks all sessions first and stops with exit code 107 if any is no longer valid; run the seed again to refresh them.
+
 ### 2. Start the Production Server
 Start the local services (Postgres, Redis + Upstash-compatible proxy) and a production build with the **real** per-user export quota (20 exports / 5 minutes), so the test sees what users see:
 
@@ -450,12 +462,15 @@ npm run build
 npm start
 ```
 
-Do **not** raise `EXPORT_RATE_LIMIT` for the mixed test: a quota error is a real user-facing failure and the test must count it. Only the export-only stress benchmark (`loadtest:export`) needs `$env:EXPORT_RATE_LIMIT = "5000"` on the server, because it deliberately exports on every action.
+Always test the production server (`npm start`), never `next dev`: its numbers are many times slower and mean nothing.
+
+Do **not** raise `EXPORT_RATE_LIMIT` for the realistic test (`loadtest:run`): a quota error is a real user-facing failure and the test must count it. Only `loadtest:stress` and `loadtest:export` need `$env:EXPORT_RATE_LIMIT = "5000"` on the server, because they deliberately export faster than any real user can. The variable stays set until you close that terminal, so start the server from a new one before a realistic run.
 
 ### 3. Run k6 Load Tests & Playwright Verification
-- **Mixed Load (90% dashboard / 10% CSV export):** `npm run loadtest:run`
+- **Realistic Mixed Load (90% dashboard / 10% CSV export):** `npm run loadtest:run` answers "do 50 real users get a fast app?". It is only ~12 req/s, so it cannot show a throughput regression.
+- **Mixed Stress (same mix, 0.05 s think time, server needs raised quota):** `npm run loadtest:stress` answers "did the app get slower?". Compare its `http_reqs` rate with an earlier run on the same machine. Exports queue for the 8 shared slots here, so with 1M rows `export_duration` p95 lands around 2 s and can cross its limit from normal variation; judge export speed for real users by `loadtest:run`.
 - **CSV Export Stress Benchmark (`EXPORT_RATIO=1`, server needs raised quota):** `npm run loadtest:export`
-- **PowerShell Runner (auto-seeds if tokens are missing/expired):** `.\scripts\run-loadtest.ps1 -Quick -ExportOnly`
+- **PowerShell Runner (auto-seeds if tokens are missing/expired):** `.\scripts\run-loadtest.ps1` for the realistic run; add `-Stress` or `-ExportOnly` for the stress modes, and `-Quick` for a 15-second run
 - **Playwright Browser E2E & Download Timing:** `npm run test:e2e` (or `npm run test:e2e:headed` for headed mode)
 
 In `scripts/k6-load-test.js`, export-capable roles (`OWNER`, `ADMIN`, `MEMBER`) stream CSV exports, while `VIEWER` VUs hit `/dashboard` (or verify `403 Forbidden` when `-e TEST_RBAC=true` is passed). The scenario randomizes preset ranges (`last7`, `last30`, `last90`, `ytd`, `all`), custom date ranges, and categories.
@@ -470,6 +485,14 @@ In `scripts/k6-load-test.js`, export-capable roles (`OWNER`, `ADMIN`, `MEMBER`) 
 | `dashboard_duration` | Dashboard page response time |
 
 VUs pause `THINK_TIME_MIN`–`THINK_TIME_MAX` seconds (default 2–5 s) between actions, like real users. Lowering it makes each VU export faster than any real user can within the quota.
+
+Set `MIN_RPS` and `DASHBOARD_P95_MS` (default 2000) to fail the run below a request rate or above a dashboard p95, e.g. `k6 run -e THINK_TIME_MIN=0.05 -e THINK_TIME_MAX=0.05 -e MIN_RPS=40 -e DASHBOARD_P95_MS=1500 scripts/k6-load-test.js`.
+
+**Load tests in CI.** The `perf` job runs `test:redis`, a short realistic run and a stress run on 5 × 200k rows, and fails if the server ever fell back to in-memory rate limiting. The stress run only reports at first, because GitHub runners are slower and noisier than a PC. After 5–10 runs, take the numbers from the job summaries and set two repository variables (Settings → Secrets and variables → Actions → Variables); a slow stress run then fails the job:
+- `PERF_MIN_RPS`: about 70% of the median `http_reqs` rate
+- `PERF_DASHBOARD_P95_MS`: about 1.5 × the median `dashboard_duration` p(95)
+
+200k rows keeps CI quick but can hide queries that are only slow on large tables, so run the 1M-row test locally before big database changes.
 
 To mimic Vercel's many instances locally, start several servers (e.g. `npx next start -p 3001`) and pass `-e BASE_URLS=http://localhost:3000,http://localhost:3001,http://localhost:3002`; each VU sticks to one instance, while export slots and quotas stay shared through Postgres and Redis.
 

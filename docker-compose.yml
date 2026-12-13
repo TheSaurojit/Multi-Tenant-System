@@ -35,7 +35,8 @@ services:
   # @upstash/ratelimit run unchanged against UPSTASH_REDIS_REST_URL=http://localhost:8079.
   # (serverless-redis-http — the local-dev option referenced by Upstash.)
   upstash-redis-http:
-    image: hiett/serverless-redis-http:latest
+    # Pinned by digest (the 2024-05-11 "latest"); re-run `npm run test:redis` after changing it.
+    image: hiett/serverless-redis-http@sha256:5b0bb9239fce53abf87b2018a7a0deb9ec7bd900c5360738fe5fbeeb426f9150
     container_name: saas_analytics_upstash_http
     restart: unless-stopped
     depends_on:

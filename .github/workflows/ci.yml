@@ -65,3 +65,96 @@ jobs:
         run: npm run build
         env:
           NEXT_TELEMETRY_DISABLED: 1
+
+  perf:
+    name: Redis Rate Limit & Load Test
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 25
+
+    env:
+      JWT_SECRET: "ci-dummy-jwt-secret-with-minimum-32-characters"
+      DATABASE_URL: "postgresql://saas_user:saas_password@localhost:5432/saas_analytics?schema=public"
+      NEXT_PUBLIC_APP_URL: "http://localhost:3000"
+      NEXT_TELEMETRY_DISABLED: 1
+      TRUSTED_IP_HEADER: "x-forwarded-for"
+      UPSTASH_REDIS_REST_URL: "http://localhost:8079"
+      UPSTASH_REDIS_REST_TOKEN: "local_upstash_dev_token"
+      # The stress run exports far faster than a real user's quota allows.
+      EXPORT_RATE_LIMIT: 5000
+      LOADTEST_ROWS_PER_COMPANY: 200000
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Setup k6
+        uses: grafana/setup-k6-action@v1
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Same containers developers use, so this also tests docker-compose.yml.
+      - name: Start Postgres, Redis & Upstash emulator
+        run: docker compose up -d --wait
+
+      - name: Test distributed rate limiting against Redis
+        run: npm run test:redis
+
+      # VACUUM now, so autovacuum does not start in the middle of a measurement.
+      - name: Migrate & seed load-test data
+        run: |
+          npx prisma migrate deploy
+          npm run loadtest:seed
+          docker compose exec -T postgres psql -U saas_user -d saas_analytics -c 'VACUUM (ANALYZE) "DataPoint", "DailyRollup"'
+
+      - name: Build & start production server
+        run: |
+          npm run build
+          npm start > server.log 2>&1 &
+          curl --silent --fail --output /dev/null --retry 60 --retry-delay 1 --retry-all-errors http://localhost:3000/login
+
+      - name: Load test (realistic think time)
+        run: npm run loadtest:quick
+
+      # Regression gate. Reports only until the repository variable PERF_MIN_RPS
+      # is set (Settings > Secrets and variables > Actions > Variables); from then
+      # on it blocks. See "Load tests in CI" in README.md for choosing the values.
+      - name: Load test (stress gate)
+        continue-on-error: ${{ vars.PERF_MIN_RPS == '' }}
+        shell: bash
+        env:
+          MIN_RPS: ${{ vars.PERF_MIN_RPS }}
+          DASHBOARD_P95_MS: ${{ vars.PERF_DASHBOARD_P95_MS }}
+          RAMP_DURATION: 10s
+          DURATION: 60s
+          COOLDOWN_DURATION: 5s
+        run: npm run loadtest:stress -- --quiet 2>&1 | tee stress.txt
+
+      - name: Publish stress numbers
+        if: ${{ !cancelled() && hashFiles('stress.txt') != '' }}
+        run: |
+          {
+            echo '### Stress run'
+            echo '```'
+            grep -E '(http_reqs|dashboard_duration|export_duration|export_failures|failed_requests)\.*:' stress.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail if rate limiting fell back to memory
+        if: ${{ !cancelled() && hashFiles('server.log') != '' }}
+        run: |
+          if grep -E 'RATE_LIMIT_DEGRADED|ratelimit\.peek_error' server.log | head -5 | grep .; then
+            echo '::error::Rate limiting degraded to in-memory limits during the load test'
+            exit 1
+          fi
+
+      - name: Show server log on failure
+        if: ${{ failure() }}
+        run: tail -n 100 server.log || true

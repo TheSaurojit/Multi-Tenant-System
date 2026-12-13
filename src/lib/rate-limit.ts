@@ -55,17 +55,13 @@ const upstashToken = process.env.UPSTASH_REDIS_REST_TOKEN
 export const isUpstashConfigured = Boolean(upstashUrl && upstashToken)
 
 /**
- * True when UPSTASH_REDIS_REST_URL points at a local Upstash-compatible proxy
- * (docker compose "upstash-redis-http" → stock Redis), never Upstash cloud.
+ * True when UPSTASH_REDIS_REST_URL points at an Upstash-compatible proxy in
+ * front of stock Redis (docker compose "upstash-redis-http"). Decided by plain
+ * http, not by hostname: the proxy is also reached as http://upstash-redis-http
+ * or http://host.docker.internal, while Upstash cloud is always https.
  */
-function isLocalUpstashEmulator(url: string | undefined): boolean {
-  if (!url) return false
-  try {
-    const { hostname } = new URL(url)
-    return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]'
-  } catch {
-    return false
-  }
+export function isUpstashEmulator(url: string | undefined): boolean {
+  return /^http:\/\//i.test(url?.trim() ?? '')
 }
 
 /**
@@ -95,7 +91,7 @@ function withLocalScriptCompat(redis: Redis): Redis {
 function createRedisClient(): Redis | null {
   if (!isUpstashConfigured) return null
   const client = new Redis({ url: upstashUrl!, token: upstashToken! })
-  return isLocalUpstashEmulator(upstashUrl) ? withLocalScriptCompat(client) : client
+  return isUpstashEmulator(upstashUrl) ? withLocalScriptCompat(client) : client
 }
 
 let redisClient: Redis | null = createRedisClient()

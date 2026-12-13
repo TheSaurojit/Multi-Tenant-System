@@ -17,6 +17,7 @@ import {
   _setRedisClientForTesting,
   _setUpstashLimiterForTesting,
   _clearUpstashLimitersForTesting,
+  isUpstashEmulator,
 } from '../src/lib/rate-limit'
 import { sanitizeIp } from '../src/lib/request-ip'
 import { slugify, generateUniqueSlug } from '../src/lib/slug'
@@ -190,6 +191,12 @@ async function runTestSuite() {
       if (!res.allowed) legitimateAllowed = false
     }
     assert(legitimateAllowed, 'Legitimate user with null IP is not locked out by attacker attempts')
+
+    // The Lua compatibility shim applies to the local emulator under any hostname, never to Upstash cloud
+    assert(isUpstashEmulator('http://localhost:8079'), 'Emulator detected on localhost')
+    assert(isUpstashEmulator('http://upstash-redis-http'), 'Emulator detected by Docker service name')
+    assert(!isUpstashEmulator('https://example.upstash.io'), 'Upstash cloud is not treated as the emulator')
+    assert(!isUpstashEmulator(undefined), 'Missing Upstash URL is not treated as the emulator')
 
     // Upstash Failure & Fail-Closed Behavior (Issue 2 & 3)
     let alertLogged = false

@@ -9,6 +9,7 @@
     "lint": "eslint",
     "postinstall": "prisma generate",
     "test": "tsx -r ./scripts/mock-server-only.js scripts/run-tests.ts",
+    "test:redis": "tsx scripts/test-rate-limit-redis.ts",
     "test:e2e": "playwright test",
     "test:e2e:headed": "playwright test --headed",
     "db:up": "docker compose up -d",
@@ -19,7 +20,8 @@
     "db:studio": "prisma studio",
     "loadtest:seed": "tsx -r ./scripts/mock-server-only.js scripts/seed-loadtest.ts",
     "loadtest:run": "k6 run scripts/k6-load-test.js",
-    "loadtest:export": "k6 run -e EXPORT_RATIO=1 scripts/k6-load-test.js",
+    "loadtest:stress": "k6 run -e THINK_TIME_MIN=0.05 -e THINK_TIME_MAX=0.05 scripts/k6-load-test.js",
+    "loadtest:export": "k6 run -e EXPORT_RATIO=1 -e THINK_TIME_MIN=0.05 -e THINK_TIME_MAX=0.05 scripts/k6-load-test.js",
     "loadtest:quick": "k6 run -e RAMP_DURATION=3s -e DURATION=10s -e COOLDOWN_DURATION=2s scripts/k6-load-test.js"
   },
   "dependencies": {

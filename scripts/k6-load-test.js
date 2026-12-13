@@ -12,8 +12,20 @@ const TEST_RBAC = __ENV.TEST_RBAC === "true";
 // Think time between a VU's actions, in seconds. Real users pause between
 // clicks; without it each VU fires far more exports than the per-user quota
 // (20 / 5 min) allows and the test measures a load no real user can create.
+// That realistic load is light (~12 req/s at 50 VUs), so it cannot reveal a
+// throughput regression: the loadtest:stress / loadtest:export scripts set both
+// to 0.05 and need a raised EXPORT_RATE_LIMIT on the server.
 const THINK_TIME_MIN = Number(__ENV.THINK_TIME_MIN ?? 2);
 const THINK_TIME_MAX = Number(__ENV.THINK_TIME_MAX ?? 5);
+
+// Optional regression gate (used by CI). Without think time each VU waits for its
+// response before sending the next request, so a slower app shows up mainly as
+// fewer requests per second; MIN_RPS is the check that catches it.
+const MIN_RPS = Number(__ENV.MIN_RPS || 0);
+const DASHBOARD_P95_MS = Number(__ENV.DASHBOARD_P95_MS || 2000);
+if (!(MIN_RPS >= 0) || !(DASHBOARD_P95_MS > 0)) {
+  throw new Error("MIN_RPS and DASHBOARD_P95_MS must be numbers");
+}
 
 // Same retry contract as the browser (src/lib/export-client.ts): one shared file.
 const EXPORT_POLICY = JSON.parse(open("../src/lib/export-retry-policy.json"));
@@ -46,7 +58,8 @@ export const options = {
   // wait server-side for a slot, so per-request time is not what the user
   // feels. dashboard_duration and export_duration are the user-facing numbers.
   thresholds: {
-    ...(EXPORT_RATIO < 1 ? { dashboard_duration: ["p(95)<2000", "p(99)<3000"] } : {}),
+    ...(MIN_RPS > 0 ? { http_reqs: [`rate>=${MIN_RPS}`] } : {}),
+    ...(EXPORT_RATIO < 1 ? { dashboard_duration: [`p(95)<${DASHBOARD_P95_MS}`, "p(99)<3000"] } : {}),
     ...(EXPORT_RATIO > 0
       ? { export_duration: ["p(95)<2000", "p(99)<3000"], export_failures: ["count==0"] }
       : {}),
@@ -144,16 +157,37 @@ if (
   );
 }
 
+function sessionCookie(vu) {
+  const cookies = [`saas_auth_token=${vu.token}`];
+  if (vu.orgId) cookies.push(`saas_active_org=${vu.orgId}`);
+  if (vu.workspaceId) cookies.push(`saas_active_workspace=${vu.workspaceId}`);
+  return cookies.join("; ");
+}
+
+// Stop before measuring if any saved session is no longer valid (expired, or the
+// user logged out / reset the password since seeding). Such a VU would only ever
+// be redirected to /login, which looks like an app failure in the results.
+export function setup() {
+  const vus = VUS_LIST.slice(0, TARGET_VUS);
+  const responses = http.batch(
+    vus.map((vu) => {
+      const headers = { Cookie: sessionCookie(vu), "User-Agent": "k6-loadtest/1.0" };
+      if (VERCEL_PROTECTION_BYPASS) headers["x-vercel-protection-bypass"] = VERCEL_PROTECTION_BYPASS;
+      return ["GET", `${BASE_URLS[0]}/dashboard?range=last7`, null, { headers, redirects: 0 }];
+    })
+  );
+  const stale = vus.filter((_, i) => [302, 307, 401].includes(responses[i].status)).map((vu) => vu.vu);
+  if (stale.length > 0) {
+    throw new Error(
+      `Saved session is no longer valid for ${stale.length} of ${vus.length} users (VU ${stale.join(", ")}). ` +
+        'Run "npm run loadtest:seed" to refresh them.'
+    );
+  }
+}
+
 export default function () {
   const vu = VUS_LIST[(__VU - 1) % VUS_LIST.length];
   const BASE_URL = BASE_URLS[(__VU - 1) % BASE_URLS.length];
-  const cookieHeaders = [`saas_auth_token=${vu.token}`];
-  if (vu.orgId) {
-    cookieHeaders.push(`saas_active_org=${vu.orgId}`);
-  }
-  if (vu.workspaceId) {
-    cookieHeaders.push(`saas_active_workspace=${vu.workspaceId}`);
-  }
 
   // Dynamic randomized query parameters per iteration
   const rangeIdx = (__ITER + __VU * 7) % (PRESET_RANGES.length + CUSTOM_RANGES.length);
@@ -185,7 +219,7 @@ export default function () {
     : (__ENV.TARGET_PATH || `/dashboard?${rangeParam}${catParam}`);
 
   const headers = {
-    Cookie: cookieHeaders.join("; "),
+    Cookie: sessionCookie(vu),
     "User-Agent": "k6-loadtest/1.0",
     Accept: hitExport
       ? "text/csv,text/plain,*/*"
