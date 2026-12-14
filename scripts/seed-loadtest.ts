@@ -43,6 +43,52 @@ interface VuConfig {
   token: string
 }
 
+async function provisionUser(params: {
+  email: string
+  name: string
+  role: Role
+  orgId: string
+  passwordHash: string
+}): Promise<{ userId: string; token: string }> {
+  const { email, name, role, orgId, passwordHash } = params
+  const user = await prisma.user.upsert({
+    where: { email },
+    update: {
+      name,
+      sessionVersion: 1,
+    },
+    create: {
+      email,
+      name,
+      passwordHash,
+      emailVerified: new Date(),
+      sessionVersion: 1,
+    },
+  })
+
+  await prisma.membership.upsert({
+    where: {
+      userId_organizationId: {
+        userId: user.id,
+        organizationId: orgId,
+      },
+    },
+    update: { role },
+    create: {
+      userId: user.id,
+      organizationId: orgId,
+      role,
+    },
+  })
+
+  const token = await createSessionToken({
+    userId: user.id,
+    email: user.email,
+    sessionVersion: user.sessionVersion,
+  })
+  return { userId: user.id, token }
+}
+
 async function seedLoadTest() {
   if (!Number.isInteger(TOTAL_USERS) || TOTAL_USERS < 1) {
     throw new Error(`Invalid LOADTEST_USERS: ${TOTAL_USERS}`)
@@ -61,6 +107,9 @@ async function seedLoadTest() {
 
   const passwordHash = await bcrypt.hash('password123', 10)
   const vus: VuConfig[] = []
+  // Used only by test:quota. Kept out of `vus` so that no load test spends its
+  // export quota, and test:quota never resets the quota of a load-test user.
+  let quotaUser: { userId: string; token: string; orgId: string; workspaceId: string } | undefined
   const companiesSummary: Array<{
     id: string
     slug: string
@@ -124,50 +173,16 @@ async function seedLoadTest() {
       const email = `loadtest_vu_${globalUserIndex}@company${c}.local`
       const name = `LoadTest VU ${globalUserIndex} (${role})`
 
-      const user = await prisma.user.upsert({
-        where: { email },
-        update: {
-          name,
-          sessionVersion: 1,
-        },
-        create: {
-          email,
-          name,
-          passwordHash,
-          emailVerified: new Date(),
-          sessionVersion: 1,
-        },
-      })
+      const { userId, token } = await provisionUser({ email, name, role, orgId: org.id, passwordHash })
 
       if (!ownerUserId || role === 'OWNER') {
-        ownerUserId = user.id
+        ownerUserId = userId
       }
-
-      await prisma.membership.upsert({
-        where: {
-          userId_organizationId: {
-            userId: user.id,
-            organizationId: org.id,
-          },
-        },
-        update: { role },
-        create: {
-          userId: user.id,
-          organizationId: org.id,
-          role,
-        },
-      })
-
-      const token = await createSessionToken({
-        userId: user.id,
-        email: user.email,
-        sessionVersion: user.sessionVersion,
-      })
 
       vus.push({
         vu: globalUserIndex,
-        userId: user.id,
-        email: user.email,
+        userId,
+        email,
         role,
         canExport: role !== 'VIEWER',
         orgId: org.id,
@@ -176,6 +191,17 @@ async function seedLoadTest() {
         workspaceId: workspace.id,
         token,
       })
+    }
+
+    if (c === 1) {
+      const provisioned = await provisionUser({
+        email: 'loadtest_quota@company1.local',
+        name: 'LoadTest Quota Test User',
+        role: 'MEMBER',
+        orgId: org.id,
+        passwordHash,
+      })
+      quotaUser = { ...provisioned, orgId: org.id, workspaceId: workspace.id }
     }
 
     const datasetId = `ds_loadtest_c${c}`
@@ -290,6 +316,7 @@ async function seedLoadTest() {
         targetVus: TOTAL_USERS,
         companies: companiesSummary,
         vus,
+        quotaUser,
       },
       null,
       2

@@ -144,6 +144,7 @@ jobs:
       # is set (Settings > Secrets and variables > Actions > Variables); from then
       # on it blocks. See "Load tests in CI" in README.md for choosing the values.
       - name: Load test (stress gate)
+        id: stress
         continue-on-error: ${{ vars.PERF_MIN_RPS == '' }}
         shell: bash
         env:
@@ -154,11 +155,25 @@ jobs:
           COOLDOWN_DURATION: 5s
         run: npm run loadtest:stress -- --quiet 2>&1 | tee stress.txt
 
+      # `outcome` is the result before continue-on-error turns it green.
       - name: Publish stress numbers
         if: ${{ !cancelled() && hashFiles('stress.txt') != '' }}
+        env:
+          STRESS_OUTCOME: ${{ steps.stress.outcome }}
+          MIN_RPS: ${{ vars.PERF_MIN_RPS }}
         run: |
+          if [ -n "$MIN_RPS" ]; then
+            gate="Gate active (PERF_MIN_RPS=$MIN_RPS)"
+          else
+            gate='Gate inactive: PERF_MIN_RPS is not set, so this result cannot fail the job'
+            if [ "$STRESS_OUTCOME" = failure ]; then
+              echo '::warning title=Stress run failed (not blocking)::The job stays green only because PERF_MIN_RPS is not set.'
+            fi
+          fi
           {
-            echo '### Stress run'
+            echo "### Stress run: $STRESS_OUTCOME"
+            echo "$gate"
+            echo
             echo '```'
             grep -E '(http_reqs|dashboard_duration|export_duration|export_failures|failed_requests)\.*:' stress.txt || true
             echo '```'

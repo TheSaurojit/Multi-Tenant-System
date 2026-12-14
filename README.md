@@ -419,7 +419,7 @@ When running `npm run db:seed`, the following demo accounts are created with pas
 | `npm run lint` | Runs ESLint to check code quality |
 | `npm test` | Runs the automated unit/integration test suite (CSV parsing, RBAC, rate limiting, plan quotas, analytics cache identity, and more) |
 | `npm run test:redis` | Proves rate limits are shared across processes through the local Redis emulator (needs `npm run db:up`) |
-| `npm run test:quota` | Proves a running production server allows exactly 20 exports per user and refuses the 21st (needs `loadtest:seed` and a server without a raised `EXPORT_RATE_LIMIT`) |
+| `npm run test:quota` | Proves a running production server allows exactly 20 exports per user and refuses the 21st, using its own seeded user (needs `loadtest:seed` and a server without a raised `EXPORT_RATE_LIMIT`) |
 | `npm run test:e2e` | Runs Playwright headless E2E & browser performance tests (`e2e/csv-export.spec.ts`) |
 | `npm run test:e2e:headed` | Runs Playwright E2E tests in a visible Chromium window for visual debugging |
 | `npm run postinstall` | Generates Prisma Client (`prisma generate`) automatically upon `npm install` |
@@ -451,7 +451,7 @@ Run the unified seed script (`scripts/seed-loadtest.ts`, which replaces the lega
 npm run loadtest:seed
 ```
 
-This creates **50 demo users** distributed across **5 companies** (`LoadTest Company 1`–`5`, on the `ADVANCED` plan with a `sales-ops` workspace), assigns **`OWNER`**, **`ADMIN`**, **`MEMBER`**, and **`VIEWER`** roles in each company, and seeds **1,000,000 `DataPoint` rows** plus **`DailyRollup` aggregations** per company. It writes per-VU JWT session tokens and org/workspace mappings to gitignored `loadtest-config.json` and `loadtest-tokens.json`.
+This creates **50 demo users** distributed across **5 companies** (`LoadTest Company 1`–`5`, on the `ADVANCED` plan with a `sales-ops` workspace), assigns **`OWNER`**, **`ADMIN`**, **`MEMBER`**, and **`VIEWER`** roles in each company, and seeds **1,000,000 `DataPoint` rows** plus **`DailyRollup` aggregations** per company. It also creates one extra user, kept out of the load tests, whose export quota only `test:quota` uses. It writes per-VU JWT session tokens and org/workspace mappings to gitignored `loadtest-config.json` and `loadtest-tokens.json`.
 
 You can customize the scale with environment variables:
 ```powershell
@@ -495,7 +495,9 @@ VUs pause `THINK_TIME_MIN`–`THINK_TIME_MAX` seconds (default 2–5 s) between 
 
 Set `MIN_RPS` and `DASHBOARD_P95_MS` (default 2000) to fail the run below a request rate or above a dashboard p95, e.g. `k6 run -e THINK_TIME_MIN=0.05 -e THINK_TIME_MAX=0.05 -e MIN_RPS=40 -e DASHBOARD_P95_MS=1500 scripts/k6-load-test.js`.
 
-**Load tests in CI.** The `perf` job runs `test:redis`, then a short realistic run and `test:quota` against a server with the real export quota, then restarts the server with `EXPORT_RATE_LIMIT=5000` for a stress run, all on 5 × 200k rows. It fails if the server ever fell back to in-memory rate limiting. The stress run only reports at first, because GitHub runners are slower and noisier than a PC. After 5–10 runs, take the numbers from the job summaries and set two repository variables (Settings → Secrets and variables → Actions → Variables); a slow stress run then fails the job:
+**Load tests in CI.** The `perf` job runs `test:redis`, then a short realistic run and `test:quota` against a server with the real export quota, then restarts the server with `EXPORT_RATE_LIMIT=5000` for a stress run, all on 5 × 200k rows. It fails if the server ever fell back to in-memory rate limiting.
+
+**The stress gate does nothing until you set `PERF_MIN_RPS`.** Until then a failed stress run (including failed requests or exports) still leaves the job green, so a green `perf` job does not mean the stress run passed: check the result in the job summary. Setting only `PERF_DASHBOARD_P95_MS` does not turn the gate on. It starts out this way because GitHub runners are slower and noisier than a PC. After 5–10 runs, take the numbers from the job summaries and set two repository variables (Settings → Secrets and variables → Actions → Variables); a slow stress run then fails the job:
 - `PERF_MIN_RPS`: about 70% of the median `http_reqs` rate
 - `PERF_DASHBOARD_P95_MS`: about 1.5 × the median `dashboard_duration` p(95)
 
